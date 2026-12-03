@@ -13,22 +13,29 @@ library;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
+import '../../../routes/app_navigator.dart';
+import '../../../shared/widgets/source_switcher_pill.dart';
 import '../../../widgets/app_drawer.dart';
 import '../../../widgets/adaptive_site_navigation.dart';
 import '../../../core/responsive_utils.dart';
+import '../../root/root_controller.dart';
 import '../pornhub_controller.dart';
 import 'pornhub_more_page.dart';
 import 'pornhub_mine_tab.dart';
-import 'pornhub_search_page.dart';
 import 'pornhub_subscriptions_tab.dart';
 import 'pornhub_video_list_tab.dart';
 
 class PornHubMainView extends StatelessWidget {
-  const PornHubMainView({super.key});
+  const PornHubMainView({super.key, this.embedded = false});
+
+  final bool embedded;
 
   @override
   Widget build(BuildContext context) {
     final ctrl = PornHubController.to;
+    if (embedded) {
+      return _LazyPornHubEmbeddedTabs(ctrl: ctrl);
+    }
     final theme = Theme.of(context);
 
     final destinations = const <NavigationDestination>[
@@ -54,102 +61,150 @@ class PornHubMainView extends StatelessWidget {
       ),
     ];
     final isWide = ResponsiveLayout.isWideScreen(context);
-    return Obx(
-      () => AdaptiveSiteNavigation(
-        destinations: destinations,
-        selectedIndex: ctrl.currentTabIndex.value,
-        onSelected: ctrl.switchTab,
-        child: Scaffold(
-          backgroundColor: theme.scaffoldBackgroundColor,
-          drawer: const AppDrawer(),
-          appBar: AppBar(
-            leading: Builder(
-              builder: (ctx) => IconButton(
-                tooltip: '打开功能与版面抽屉',
-                icon: const Icon(Icons.menu_rounded),
-                onPressed: () => Scaffold.of(ctx).openDrawer(),
-              ),
+    return AdaptiveSiteNavigation(
+      destinations: destinations,
+      selectedIndex: ctrl.currentTabIndex.value,
+      onSelected: ctrl.switchTab,
+      child: Scaffold(
+        backgroundColor: theme.scaffoldBackgroundColor,
+        drawer: const AppDrawer(),
+        appBar: AppBar(
+          toolbarHeight: 56,
+          leading: Builder(
+            builder: (ctx) => IconButton(
+              tooltip: '打开功能与版面抽屉',
+              icon: const Icon(Icons.menu_rounded),
+              onPressed: () => Scaffold.of(ctx).openDrawer(),
             ),
-            title: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 7,
-                    vertical: 2,
+          ),
+          title: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 8,
+                  vertical: 3,
+                ),
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [
+                      theme.colorScheme.primary,
+                      theme.colorScheme.tertiary,
+                    ],
                   ),
-                  decoration: BoxDecoration(
-                    color: theme.colorScheme.primary,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Text(
-                    'P',
-                    style: TextStyle(
-                      // 徽标底是 colorScheme.primary，文字必须用 onPrimary ——
-                      // 莫奈取色下 primary 可能是浅色，写死白色会看不清。
-                      color: theme.colorScheme.onPrimary,
-                      fontWeight: FontWeight.w900,
-                      fontSize: 16,
-                      height: 1.1,
-                    ),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  'P',
+                  style: TextStyle(
+                    // 徽标底是 colorScheme.primary，文字必须用 onPrimary ——
+                    // 莫奈取色下 primary 可能是浅色，写死白色会看不清。
+                    color: theme.colorScheme.onPrimary,
+                    fontWeight: FontWeight.w900,
+                    fontSize: 16,
+                    height: 1.1,
                   ),
                 ),
-                const SizedBox(width: 8),
-                Text(
-                  'PornHub',
-                  style:
-                      theme.appBarTheme.titleTextStyle ??
-                      theme.textTheme.titleMedium,
-                ),
-              ],
-            ),
-            actions: <Widget>[
-              IconButton(
-                tooltip: '搜索视频',
-                icon: const Icon(Icons.search_rounded),
-                onPressed: () => Get.to<void>(() => const PornHubSearchPage()),
               ),
-              // 分类 / 片单 / 明星 作为子页面入口，不占主导航。
-              PopupMenuButton<int>(
-                tooltip: '更多',
-                onSelected: (value) =>
-                    Get.to<void>(() => PornHubMorePage(initialIndex: value)),
-                itemBuilder: (context) => const <PopupMenuEntry<int>>[
-                  PopupMenuItem<int>(value: 0, child: Text('分类')),
-                  PopupMenuItem<int>(value: 1, child: Text('片单')),
-                  PopupMenuItem<int>(value: 2, child: Text('明星')),
-                ],
+              const SizedBox(width: 8),
+              Text(
+                'PornHub',
+                style:
+                    theme.appBarTheme.titleTextStyle ??
+                    theme.textTheme.titleMedium,
               ),
             ],
           ),
-          body: Obx(() {
-            final currentIdx = ctrl.currentTabIndex.value;
-            return IndexedStack(
-              index: currentIdx,
-              children: <Widget>[
-                const PornHubVideoListTab(path: '/recommended?o=time'),
-                PornHubVideoListTab(
-                  path: PornHubController.hotPath,
-                  showSortBar: true,
-                ),
-                const PornHubSubscriptionsTab(),
-                // 最右位原为「收藏」，现按用户要求改为「我的」：
-                // 内含 收藏 / 片单 / 历史 三个板块（顶部按钮切换）。
-                const PornHubMineTab(),
+          actions: <Widget>[
+            IconButton(
+              tooltip: '搜索视频',
+              icon: const Icon(Icons.search_rounded),
+              onPressed: () => AppNavigator.toSearch(),
+            ),
+            // 分类 / 片单 / 明星 作为子页面入口，不占主导航。
+            PopupMenuButton<int>(
+              tooltip: '更多',
+              onSelected: (value) =>
+                  Get.to<void>(() => PornHubMorePage(initialIndex: value)),
+              itemBuilder: (context) => const <PopupMenuEntry<int>>[
+                PopupMenuItem<int>(value: 0, child: Text('分类')),
+                PopupMenuItem<int>(value: 1, child: Text('片单')),
+                PopupMenuItem<int>(value: 2, child: Text('明星')),
               ],
-            );
-          }),
-          bottomNavigationBar: isWide
-              ? null
-              : Obx(
-                  () => NavigationBar(
-                    selectedIndex: ctrl.currentTabIndex.value,
-                    onDestinationSelected: ctrl.switchTab,
-                    destinations: destinations,
-                  ),
-                ),
+            ),
+          ],
         ),
+        body: Column(
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+              child: Obx(() {
+                final rootCtrl = RootController.to;
+                return SourceSwitcherPill(
+                  platforms: AppPlatform.values,
+                  activePlatform: rootCtrl.platform.value,
+                  onSelected: rootCtrl.switchTo,
+                );
+              }),
+            ),
+            Expanded(
+              child: _LazyPornHubEmbeddedTabs(ctrl: ctrl),
+            ),
+          ],
+        ),
+        bottomNavigationBar: isWide
+            ? null
+            : Obx(
+                () => NavigationBar(
+                  selectedIndex: ctrl.currentTabIndex.value,
+                  onDestinationSelected: ctrl.switchTab,
+                  destinations: destinations,
+                ),
+              ),
       ),
     );
+  }
+}
+
+class _LazyPornHubEmbeddedTabs extends StatefulWidget {
+  const _LazyPornHubEmbeddedTabs({required this.ctrl});
+
+  final PornHubController ctrl;
+
+  @override
+  State<_LazyPornHubEmbeddedTabs> createState() =>
+      _LazyPornHubEmbeddedTabsState();
+}
+
+class _LazyPornHubEmbeddedTabsState extends State<_LazyPornHubEmbeddedTabs> {
+  final List<Widget?> _cachedTabs = List<Widget?>.filled(4, null);
+
+  Widget _tabAt(int index) {
+    return _cachedTabs[index] ??= switch (index) {
+      0 => const PornHubVideoListTab(path: '/recommended?o=time'),
+      1 => PornHubVideoListTab(
+        path: PornHubController.hotPath,
+        showSortBar: true,
+      ),
+      2 => const PornHubSubscriptionsTab(),
+      _ => const PornHubMineTab(),
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _cachedTabs[0] ??= _tabAt(0);
+    return Obx(() {
+      final currentIdx = widget.ctrl.currentTabIndex.value.clamp(0, 3);
+      _tabAt(currentIdx);
+      return IndexedStack(
+        index: currentIdx,
+        children: List<Widget>.generate(
+          4,
+          (i) => _cachedTabs[i] ?? const SizedBox.shrink(),
+          growable: false,
+        ),
+      );
+    });
   }
 }

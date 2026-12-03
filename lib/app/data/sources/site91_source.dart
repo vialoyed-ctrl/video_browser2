@@ -181,7 +181,8 @@ class Site91Source implements VideoSource {
   Timer? _diskFlushTimer;
   final Map<String, String> _pendingDiskWrites = <String, String>{};
 
-  bool _diskCacheLoaded = false;
+  Future<void>? _diskCacheLoadFuture;
+  int _cacheGeneration = 0;
 
   /// 在应用退出前调用，把待写入的缓存落盘。非 [VideoSource] 接口成员，
   /// 由持有方按需调用；不调用也只是丢掉最多几秒内的写入，无副作用。
@@ -198,6 +199,7 @@ class Site91Source implements VideoSource {
   /// 却会占住 40 条磁盘配额；更要紧的是解析出来的视频地址仍指向已失效的 host，
   /// 点开必然失败 —— 用户看到的正是「换了域名还是打不开」。
   Future<void> clearHtmlCache() async {
+    _cacheGeneration++;
     final memoryEntries = _htmlCache.length;
     _htmlCache.clear();
     _detailCache.clear();
@@ -239,45 +241,73 @@ class Site91Source implements VideoSource {
     return DateTime.now().isBefore(safeUntil);
   }
 
-  /// 读取磁盘缓存并填充内存缓存。只执行一次。
-  Future<void> _ensureDiskCacheLoaded() async {
-    if (_diskCacheLoaded) return;
-    _diskCacheLoaded = true;
+  /// 读取磁盘缓存并填充内存缓存。只执行一次且合并并发调用。
+  Future<void> _ensureDiskCacheLoaded() =>
+      _diskCacheLoadFuture ??= _loadDiskCacheCore();
+
+  Future<void> _loadDiskCacheCore() async {
+    final gen = _cacheGeneration;
     try {
       final prefs = await SharedPreferences.getInstance();
-      final keys = prefs
-          .getKeys()
-          .where((k) => k.startsWith(_diskCacheKeyPrefix))
-          .toList();
-      for (final key in keys) {
+      final rawEntries = <String, String>{};
+      for (final key in prefs.getKeys()) {
+        if (!key.startsWith(_diskCacheKeyPrefix)) continue;
         final raw = prefs.getString(key);
-        if (raw == null || raw.isEmpty) continue;
-        try {
-          final inflated = utf8.decode(
-            gzip.decode(base64Decode(raw)),
-            allowMalformed: true,
-          );
-          final url = utf8.decode(
-            base64Url.decode(key.substring(_diskCacheKeyPrefix.length)),
-          );
-          if (_isVideoDetailUrl(url)) {
-            // Older app versions persisted detail pages with signed stream
-            // URLs. Remove those entries so playback resolves a fresh URL.
-            await prefs.remove(key);
-            continue;
-          }
-          _htmlCache[url] = (html: inflated, at: DateTime.now());
-        } catch (_) {
-          // 单条损坏只丢这一条，不影响其它。
-          unawaited(prefs.remove(key));
-        }
+        if (raw != null && raw.isNotEmpty) rawEntries[key] = raw;
       }
-      if (keys.isNotEmpty) {
-        AppLogger.i('Site91', '磁盘缓存已载入 ${_htmlCache.length} 条页面');
+      if (rawEntries.isEmpty) return;
+      final decoded = await Isolate.run(
+        () => _inflateDiskCacheEntries(rawEntries),
+      );
+      if (gen != _cacheGeneration) return;
+      final now = DateTime.now();
+      for (final entry in decoded.entries.entries) {
+        _htmlCache.putIfAbsent(entry.key, () => (html: entry.value, at: now));
       }
+      for (final key in decoded.keysToRemove) {
+        unawaited(prefs.remove(key));
+      }
+      AppLogger.i('Site91', '磁盘缓存已载入 ${_htmlCache.length} 条页面');
     } catch (e) {
       AppLogger.w('Site91', '载入磁盘缓存失败: $e');
     }
+  }
+
+  static ({Map<String, String> entries, List<String> keysToRemove})
+  _inflateDiskCacheEntries(Map<String, String> rawEntries) {
+    final entries = <String, String>{};
+    final keysToRemove = <String>[];
+    for (final entry in rawEntries.entries) {
+      try {
+        final url = utf8.decode(
+          base64Url.decode(entry.key.substring(_diskCacheKeyPrefix.length)),
+        );
+        if (_videoLinkPattern.hasMatch(url)) {
+          keysToRemove.add(entry.key);
+          continue;
+        }
+        final inflated = utf8.decode(
+          gzip.decode(base64Decode(entry.value)),
+          allowMalformed: true,
+        );
+        entries[url] = inflated;
+      } catch (_) {
+        keysToRemove.add(entry.key);
+      }
+    }
+    return (entries: entries, keysToRemove: keysToRemove);
+  }
+
+  static Map<String, String> _deflateDiskCacheEntries(
+    Map<String, String> batch,
+  ) {
+    final compressed = <String, String>{};
+    for (final entry in batch.entries) {
+      compressed[entry.key] = base64Encode(
+        gzip.encode(utf8.encode(entry.value)),
+      );
+    }
+    return compressed;
   }
 
   void _scheduleDiskFlush() {
@@ -289,13 +319,17 @@ class Site91Source implements VideoSource {
 
   Future<void> _flushDiskCache() async {
     if (_pendingDiskWrites.isEmpty) return;
+    final gen = _cacheGeneration;
     final batch = Map<String, String>.of(_pendingDiskWrites);
     _pendingDiskWrites.clear();
     try {
+      final compressedMap = await Isolate.run(
+        () => _deflateDiskCacheEntries(batch),
+      );
+      if (gen != _cacheGeneration) return;
       final prefs = await SharedPreferences.getInstance();
-      for (final entry in batch.entries) {
-        final compressed = base64Encode(gzip.encode(utf8.encode(entry.value)));
-        await prefs.setString(entry.key, compressed);
+      for (final entry in compressedMap.entries) {
+        await prefs.setString(entry.key, entry.value);
       }
       // 控制磁盘条目总量：超出就按插入序丢掉最早的。
       final allKeys = prefs
@@ -325,15 +359,18 @@ class Site91Source implements VideoSource {
   }
 
   /// 取缓存的 HTML。[allowStale] 为 true 时无视新鲜度直接返回旧内容
-  /// （用于「先渲染、后刷新」）。
-  String? _cachedHtml(String url, {bool allowStale = true}) {
+  /// （用于「先渲染、后刷新」），并通过 `isStale` 告知调用方是否需要后台刷新。
+  ({String html, bool isStale})? _cachedHtml(
+    String url, {
+    bool allowStale = true,
+  }) {
     final entry = _htmlCache[url];
     if (entry == null) return null;
-    if (!allowStale &&
-        DateTime.now().difference(entry.at) > _htmlCacheStaleAfter) {
+    final isStale = DateTime.now().difference(entry.at) > _htmlCacheStaleAfter;
+    if (!allowStale && isStale) {
       return null;
     }
-    return entry.html;
+    return (html: entry.html, isStale: isStale);
   }
 
   /// 后台静默刷新指定 URL（不等待、不抛错）。
@@ -346,16 +383,24 @@ class Site91Source implements VideoSource {
         !_backgroundRevalidations.add(url)) {
       return;
     }
-    unawaited(() async {
+    late final Future<String> task;
+    task = () async {
       try {
         final fresh = await _requestOverNetwork(url, <String>{}, true);
         if (fresh.isNotEmpty) _rememberHtml(url, fresh);
+        return fresh;
       } catch (e) {
         AppLogger.d('Site91', '后台刷新 $url 失败（忽略）: $e');
+        return '';
       } finally {
         _backgroundRevalidations.remove(url);
+        if (identical(_inFlightRequests[url], task)) {
+          _inFlightRequests.remove(url);
+        }
       }
-    }());
+    }();
+    _inFlightRequests[url] = task;
+    unawaited(task);
   }
 
   String get currentBaseUrl => _baseUrl;
@@ -514,10 +559,16 @@ class Site91Source implements VideoSource {
     if (target.isEmpty) return false;
     AppLogger.i('Site91', '正在探测域名: $target');
     try {
-      final res = await _dio.get<String>(
-        target,
-        options: Options(responseType: ResponseType.plain),
-      );
+      final res = await _dio
+          .get<String>(
+            target,
+            options: Options(
+              responseType: ResponseType.plain,
+              sendTimeout: const Duration(seconds: 4),
+              receiveTimeout: const Duration(seconds: 5),
+            ),
+          )
+          .timeout(const Duration(seconds: 6));
       if (res.statusCode != 200) {
         AppLogger.w('Site91', '域名不可用 (HTTP ${res.statusCode}): $target');
         return false;
@@ -545,7 +596,21 @@ class Site91Source implements VideoSource {
   /// 内置域名只剩 `www.91porny.com` 一个，它一旦失效这条链就再也找不到候选 ——
   /// 所以这里接上发布页发现（[discoverWorkingDomain]），让自动切换重新有意义。
   /// 发现过程不经过 [_request]，不会与调用方形成递归。
-  Future<String?> _findReachableDomain(Set<String> exclude) async {
+  Future<String?>? _domainDiscoveryFuture;
+
+  Future<String?> _findReachableDomain(Set<String> exclude) {
+    final existing = _domainDiscoveryFuture;
+    if (existing != null) return existing;
+    final task = _findReachableDomainCore(exclude);
+    _domainDiscoveryFuture = task;
+    return task.whenComplete(() {
+      if (identical(_domainDiscoveryFuture, task)) {
+        _domainDiscoveryFuture = null;
+      }
+    });
+  }
+
+  Future<String?> _findReachableDomainCore(Set<String> exclude) async {
     for (final domain in defaultDomains) {
       if (exclude.contains(domain)) continue;
       if (await probeDomain(domain)) return domain;
@@ -614,11 +679,11 @@ class Site91Source implements VideoSource {
   /// 少量入口依次尝试，单个入口不可用时尽快降级。
   static const Duration _publishProbeTimeout = Duration(milliseconds: 2500);
 
-  /// 每次只探测一个地址；候选也有数量上限，避免抢占正常浏览网络。
-  static const int _discoveryConcurrency = 1;
+  /// 有限并发探测直连域名，命中即停止并取消其余在途请求。
+  static const int _discoveryConcurrency = 4;
   static const int _maxDirectCandidates = 8;
-  static const Duration _discoveryBudget = Duration(seconds: 15);
-  static const Duration _publishScanBudget = Duration(seconds: 8);
+  static const Duration _discoveryBudget = Duration(seconds: 12);
+  static const Duration _publishScanBudget = Duration(seconds: 6);
 
   /// 自动检测一个当前可用的内容域名，**找到一个就停**。
   ///
@@ -714,11 +779,13 @@ class Site91Source implements VideoSource {
           return true;
         }
 
-        for (final host in hosts) {
-          if (token.isCancelled) return null;
-          if (await usable(host)) return host;
-        }
-        return null;
+        return _firstMatch<String>(
+          hosts,
+          test: usable,
+          concurrency: 3,
+          deadline: publishDeadline,
+          cancelToken: token,
+        );
       });
       if (hit == null || session.isCancelled) {
         return DomainDiscoveryResult(
@@ -1219,9 +1286,16 @@ class Site91Source implements VideoSource {
         // served stale only while they are still inside the normal cache TTL.
         final cached = _cachedHtml(url, allowStale: !_isVideoDetailUrl(url));
         if (cached != null) {
-          AppLogger.i('Site91', '缓存命中（${cached.length} 字节），立即可用并在后台刷新: $url');
-          _revalidateInBackground(url);
-          return cached;
+          if (cached.isStale) {
+            AppLogger.i(
+              'Site91',
+              '缓存命中但已过期（${cached.html.length} 字节），立即可用并在后台刷新: $url',
+            );
+            _revalidateInBackground(url);
+          } else {
+            AppLogger.i('Site91', '缓存命中（${cached.html.length} 字节，新鲜免刷）: $url');
+          }
+          return cached.html;
         }
       }
       // 并发去重：同一 URL 正在请求中，直接复用那个 Future。
@@ -1230,6 +1304,7 @@ class Site91Source implements VideoSource {
         AppLogger.i('Site91', '复用在途请求（避免重复网络往返）: $url');
         return inFlight;
       }
+      final gen = _cacheGeneration;
       final future = _requestOverNetwork(url, triedDomains, forceRefresh);
       _inFlightRequests[url] = future;
       try {
@@ -1239,7 +1314,9 @@ class Site91Source implements VideoSource {
         // return early, and an automatic mirror retry can complete in a nested
         // request; both paths must be cached too or every repeat search pays
         // the full network round trip again.
-        if (html.isNotEmpty) _rememberHtml(url, html);
+        if (html.isNotEmpty && gen == _cacheGeneration) {
+          _rememberHtml(url, html);
+        }
         return html;
       } finally {
         _inFlightRequests.remove(url);
@@ -1268,15 +1345,15 @@ class Site91Source implements VideoSource {
         url,
         options: Options(responseType: ResponseType.plain, headers: headers),
       );
-    } catch (e) {
-      // 自动切换到其它候选域名（用户已同意「自动切并告知」，见 [onDomainChanged]）。
-      //
-      // ⚠️ 必须先存下旧域名再替换。旧实现写成：
-      //      final newDomain = await testAndFindAvailableDomain();
-      //      final newUrl = url.replaceFirst(_baseUrl, newDomain);
-      //    而 testAndFindAvailableDomain 内部已经把 _baseUrl 改成了 newDomain，
-      //    于是 replaceFirst 变成「新域名替换成新域名」—— URL 原封不动，
-      //    带着旧域名再发一次 → 必然再失败 → 无限递归。
+    } on DioException catch (e) {
+      // 仅对连接/超时/未知网络异常触发备用域名探测，避免非网络错误引发探测风暴。
+      final shouldSwitch =
+          e.type == DioExceptionType.connectionTimeout ||
+          e.type == DioExceptionType.sendTimeout ||
+          e.type == DioExceptionType.receiveTimeout ||
+          e.type == DioExceptionType.connectionError ||
+          e.type == DioExceptionType.unknown;
+      if (!shouldSwitch) rethrow;
       final previous = _baseUrl;
       AppLogger.w('Site91', '请求失败 ($e)，尝试自动切换备用域名重试...');
       final newDomain = await _findReachableDomain(tried);
@@ -1322,11 +1399,12 @@ class Site91Source implements VideoSource {
       );
       final cMatch = RegExp(r'href="([^"]*cdn-cgi[^"]*)"').firstMatch(data);
       if (cMatch != null) {
-        final challengeUrl = cMatch.group(1)!;
+        final challengeUrl = _resolveUrl(cMatch.group(1)!);
         try {
           final cRes = await _dio.get<String>(
             challengeUrl,
             options: Options(
+              responseType: ResponseType.plain,
               headers: {
                 'User-Agent': _ua,
                 'Referer': url,
@@ -1348,9 +1426,11 @@ class Site91Source implements VideoSource {
             ),
           );
           _saveCookies(retryRes.headers);
+          final retryBody = retryRes.data ?? '';
           if (retryRes.statusCode == 200 &&
-              (retryRes.data?.length ?? 0) > 1000) {
-            return retryRes.data ?? '';
+              retryBody.length > 1000 &&
+              !_looksLikeChallenge(retryBody)) {
+            return retryBody;
           }
         } catch (e) {
           AppLogger.w('Site91', '自动处理质询异常: $e');
@@ -1459,14 +1539,7 @@ class Site91Source implements VideoSource {
     }
     try {
       final html = await _request('$_baseUrl/index');
-      final doc = await _parseDocumentInBackground(html);
-      final list = <String>[];
-      for (final a in doc.querySelectorAll('a[href*="/search?keywords="]')) {
-        final kw = a.text.trim();
-        if (kw.isNotEmpty && !list.contains(kw)) {
-          list.add(kw);
-        }
-      }
+      final list = await _runParseHotKeywordsHtml(html);
       if (list.isNotEmpty) {
         _cachedHotKeywords = list;
         AppLogger.i('Site91', '成功提取到官网九色热搜词 ${list.length} 个');
@@ -1559,18 +1632,17 @@ class Site91Source implements VideoSource {
         '正在获取频道 [$channel] 分类 [$categoryPath]: 第 $page 页 ($targetUrl)',
       );
       final html = await _request(targetUrl);
-      final doc = await _parseDocumentInBackground(html);
-      final items = _parseVideoCards(
+      final base = _baseUrl;
+      final defaultAuthor = channel == ChannelType.home ? '官方精选' : null;
+      final parsed = await _runParseChannelPageHtml(
         html,
-        defaultAuthor: channel == ChannelType.home ? '官方精选' : null,
-        parsed: doc,
-      );
-      final (totalPages, totalItems) = _parsePaginationInfo(
-        doc,
-        null,
+        base,
+        defaultAuthor,
         page,
-        items.length,
       );
+      final items = parsed.items;
+      final totalPages = parsed.totalPages;
+      final totalItems = parsed.totalItems;
 
       AppLogger.i(
         'Site91',
@@ -1581,11 +1653,11 @@ class Site91Source implements VideoSource {
         page: page,
         totalPages: totalPages,
         totalItems: totalItems,
-        hasMore: page < totalPages || items.isNotEmpty,
+        hasMore: page < totalPages,
       );
     } catch (e, stack) {
       AppLogger.e('Site91', '获取频道 [$channel] 第 $page 页失败: $e', e, stack);
-      return VideoPage.empty();
+      rethrow;
     }
   }
 
@@ -1609,25 +1681,12 @@ class Site91Source implements VideoSource {
             : '$_baseUrl/author/${Uri.encodeComponent(kw)}?page=$page';
         AppLogger.i('Site91', '🔍 [搜作者ID] 第 $page 页: $kw ($url)');
         final html = await _request(url);
-        final doc = await _parseDocumentInBackground(html);
-        final items = _parseVideoCards(html, defaultAuthor: kw, parsed: doc);
-
-        // 提取汇总信息（如：“669625672” 的搜索结果共计54个视频，第1/3页）
-        String? summary;
-        final summaryElem = doc.querySelector(
-          'h5.container-title, h4.container-title',
-        );
-        if (summaryElem != null) {
-          summary = summaryElem.text.trim().replaceAll(RegExp(r'\s+'), ' ');
-        }
-        summary ??= '作者 "$kw" 的作品';
-
-        final (totalPages, totalItems) = _parsePaginationInfo(
-          doc,
-          summary,
-          page,
-          items.length,
-        );
+        final base = _baseUrl;
+        final parsed = await _runParseAuthorSearchHtml(html, base, kw, page);
+        final items = parsed.items;
+        final summary = parsed.summary;
+        final totalPages = parsed.totalPages;
+        final totalItems = parsed.totalItems;
         AppLogger.i(
           'Site91',
           '作者 [$kw] 搜索结果: ${items.length} 个视频, 第 $page/$totalPages 页 (共 $totalItems 部)',
@@ -1668,69 +1727,13 @@ class Site91Source implements VideoSource {
             .replace(queryParameters: queryParams);
         AppLogger.i('Site91', '🔍 [搜视频] 第 $page 页: $uri');
         final html = await _request(uri.toString());
-
-        final doc = await _parseDocumentInBackground(html);
-
-        // 1. 提取汇总信息（如：“66” 的搜索结果共计380个视频，第1/16页）
-        String? summary;
-        final summaryElem = doc.querySelector(
-          'h5.container-title, h4.container-title',
-        );
-        if (summaryElem != null) {
-          summary = summaryElem.text.trim().replaceAll(RegExp(r'\s+'), ' ');
-        }
-
-        // 2. 提取搜索到的用户列表（作者链接同样存在 /author/ 与 /dashen/ 两种形式）
-        final users = <SearchedUser>[];
-        for (final a in doc.querySelectorAll(
-          'a[href*="/author/"], a[href*="/dashen/"]',
-        )) {
-          final countSpan = a.querySelector('.badge, span[class*="badge"]');
-          if (countSpan != null) {
-            final countText = countSpan.text.trim();
-            final count = int.tryParse(countText) ?? 0;
-            String name = '';
-            for (final node in a.nodes) {
-              if (node != countSpan && !countSpan.contains(node)) {
-                name += node.text ?? '';
-              }
-            }
-            name = name.trim();
-            if (name.isEmpty) {
-              name = a.text.trim().replaceAll(countText, '').trim();
-            }
-            final href = a.attributes['href']?.trim() ?? '';
-            String authorId = '';
-            final authorMatch = RegExp(r'/(?:author|dashen)/([^/?#]+)')
-                .firstMatch(href);
-            if (authorMatch != null) {
-              authorId = Uri.decodeComponent(authorMatch.group(1)!.trim());
-            }
-            if (authorId.isEmpty) {
-              authorId = name;
-            }
-            if (name.isNotEmpty &&
-                !users.any((u) => u.authorId == authorId || u.name == name)) {
-              users.add(
-                SearchedUser(
-                  name: name,
-                  authorUrl: _resolveUrl(href),
-                  authorId: authorId,
-                  count: count,
-                ),
-              );
-            }
-          }
-        }
-
-        // 3. 提取视频列表
-        final items = _parseVideoCards(html, parsed: doc);
-        final (totalPages, totalItems) = _parsePaginationInfo(
-          doc,
-          summary,
-          page,
-          items.length,
-        );
+        final base = _baseUrl;
+        final parsed = await _runParseKeywordSearchHtml(html, base, page);
+        final summary = parsed.summary;
+        final users = parsed.users;
+        final items = parsed.items;
+        final totalPages = parsed.totalPages;
+        final totalItems = parsed.totalItems;
         AppLogger.i(
           'Site91',
           '关键词 [$kw] 搜索结果: ${items.length} 个视频, ${users.length} 个用户, 第 $page/$totalPages 页 (共 $totalItems 部)',
@@ -1752,11 +1755,242 @@ class Site91Source implements VideoSource {
     }
   }
 
-  Future<dom.Document> _parseDocumentInBackground(String html) =>
-      Isolate.run(() => html_parser.parse(html));
+  static final RegExp _videoTagRegex = RegExp(
+    r'<video\b[^>]*>',
+    caseSensitive: false,
+  );
+  static final RegExp _dataSrcRegex = RegExp(
+    r'''\bdata-src\s*=\s*(["'])(.*?)\1''',
+    caseSensitive: false,
+  );
+  static final RegExp _srcRegex = RegExp(
+    r'''\bsrc\s*=\s*(["'])(.*?)\1''',
+    caseSensitive: false,
+  );
+  static final RegExp _streamUrlRegex = RegExp(
+    r'''https?://[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*''',
+    caseSensitive: false,
+  );
+  static final RegExp _paginationItemsRegex = RegExp(r'共计\s*(\d+)\s*个视频');
+  static final RegExp _paginationPageRegex = RegExp(r'第\s*(\d+)\s*/\s*(\d+)\s*页');
+  static final RegExp _paginationHrefRegex = RegExp(r'[?&]page=(\d+)');
+  static final RegExp _leadingTimeRegex = RegExp(r'^\d{1,2}:\d{2}');
+  static final RegExp _bgUrlRegex = RegExp(
+    r"url\(['\x22]?([^'\x22\)]+)['\x22]?\)",
+  );
+  static final RegExp _durationRegex = RegExp(r'\b(\d{1,2}:\d{2}(?::\d{2})?)\b');
+  static final RegExp _authorTextRegex = RegExp(r'(?:作者|UP主)[：:]?\s*(\S+)');
+  static final RegExp _viewsRegex = RegExp(
+    r'([\d\.]+\s*[kKwW万]?)\s*(?:次播放|次观看|次|views)',
+  );
+  static final RegExp _dateRegex = RegExp(
+    r'(\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d+\s*(?:秒|分钟|小时|天|周|个月|月|年)前)',
+  );
+  static final RegExp _titleSanitizeRegex = RegExp(r'[/:*?"<>|\\]');
+  static final RegExp _multiSpaceRegex = RegExp(r'\s+');
+  static final RegExp _authorIdRegex = RegExp(r'/(?:author|dashen)/([^/?#]+)');
+
+  static Future<List<String>> _runParseHotKeywordsHtml(String html) =>
+      Isolate.run(() => _parseHotKeywordsHtml(html));
+
+  static Future<({List<VideoItem> items, int totalPages, int totalItems})>
+  _runParseChannelPageHtml(
+    String html,
+    String baseUrl,
+    String? defaultAuthor,
+    int page,
+  ) => Isolate.run(
+    () => _parseChannelPageHtml(html, baseUrl, defaultAuthor, page),
+  );
+
+  static Future<
+    ({
+      List<VideoItem> items,
+      String summary,
+      int totalPages,
+      int totalItems,
+    })
+  >
+  _runParseAuthorSearchHtml(
+    String html,
+    String baseUrl,
+    String kw,
+    int page,
+  ) => Isolate.run(() => _parseAuthorSearchHtml(html, baseUrl, kw, page));
+
+  static Future<
+    ({
+      String? summary,
+      List<SearchedUser> users,
+      List<VideoItem> items,
+      int totalPages,
+      int totalItems,
+    })
+  >
+  _runParseKeywordSearchHtml(String html, String baseUrl, int page) =>
+      Isolate.run(() => _parseKeywordSearchHtml(html, baseUrl, page));
+
+  static Future<VideoDetail> _runParseDetailHtmlStatic(
+    String detailUrl,
+    String html,
+    String baseUrl, [
+    String? knownStreamUrl,
+  ]) => Isolate.run(
+    () => _parseDetailHtmlStatic(detailUrl, html, baseUrl, knownStreamUrl),
+  );
+
+  static List<String> _parseHotKeywordsHtml(String html) {
+    final doc = html_parser.parse(html);
+    final list = <String>[];
+    for (final a in doc.querySelectorAll('a[href*="/search?keywords="]')) {
+      final kw = a.text.trim();
+      if (kw.isNotEmpty && !list.contains(kw)) {
+        list.add(kw);
+      }
+    }
+    return list;
+  }
+
+  static ({List<VideoItem> items, int totalPages, int totalItems})
+  _parseChannelPageHtml(
+    String html,
+    String baseUrl,
+    String? defaultAuthor,
+    int page,
+  ) {
+    final doc = html_parser.parse(html);
+    final items = _parseVideoCardsStatic(
+      html,
+      baseUrl,
+      defaultAuthor: defaultAuthor,
+      parsed: doc,
+    );
+    final (totalPages, totalItems) = _parsePaginationInfoStatic(
+      doc,
+      null,
+      page,
+      items.length,
+    );
+    return (items: items, totalPages: totalPages, totalItems: totalItems);
+  }
+
+  static ({
+    List<VideoItem> items,
+    String summary,
+    int totalPages,
+    int totalItems,
+  })
+  _parseAuthorSearchHtml(
+    String html,
+    String baseUrl,
+    String kw,
+    int page,
+  ) {
+    final doc = html_parser.parse(html);
+    final items = _parseVideoCardsStatic(
+      html,
+      baseUrl,
+      defaultAuthor: kw,
+      parsed: doc,
+    );
+    String? summary;
+    final summaryElem = doc.querySelector(
+      'h5.container-title, h4.container-title',
+    );
+    if (summaryElem != null) {
+      summary = summaryElem.text.trim().replaceAll(_multiSpaceRegex, ' ');
+    }
+    summary ??= '作者 "$kw" 的作品';
+    final (totalPages, totalItems) = _parsePaginationInfoStatic(
+      doc,
+      summary,
+      page,
+      items.length,
+    );
+    return (
+      items: items,
+      summary: summary,
+      totalPages: totalPages,
+      totalItems: totalItems,
+    );
+  }
+
+  static ({
+    String? summary,
+    List<SearchedUser> users,
+    List<VideoItem> items,
+    int totalPages,
+    int totalItems,
+  })
+  _parseKeywordSearchHtml(String html, String baseUrl, int page) {
+    final doc = html_parser.parse(html);
+    String? summary;
+    final summaryElem = doc.querySelector(
+      'h5.container-title, h4.container-title',
+    );
+    if (summaryElem != null) {
+      summary = summaryElem.text.trim().replaceAll(_multiSpaceRegex, ' ');
+    }
+
+    final users = <SearchedUser>[];
+    for (final a in doc.querySelectorAll(
+      'a[href*="/author/"], a[href*="/dashen/"]',
+    )) {
+      final countSpan = a.querySelector('.badge, span[class*="badge"]');
+      if (countSpan != null) {
+        final countText = countSpan.text.trim();
+        final count = int.tryParse(countText) ?? 0;
+        String name = '';
+        for (final node in a.nodes) {
+          if (node != countSpan && !countSpan.contains(node)) {
+            name += node.text ?? '';
+          }
+        }
+        name = name.trim();
+        if (name.isEmpty) {
+          name = a.text.trim().replaceAll(countText, '').trim();
+        }
+        final href = a.attributes['href']?.trim() ?? '';
+        String authorId = '';
+        final authorMatch = _authorIdRegex.firstMatch(href);
+        if (authorMatch != null) {
+          authorId = Uri.decodeComponent(authorMatch.group(1)!.trim());
+        }
+        if (authorId.isEmpty) {
+          authorId = name;
+        }
+        if (name.isNotEmpty &&
+            !users.any((u) => u.authorId == authorId || u.name == name)) {
+          users.add(
+            SearchedUser(
+              name: name,
+              authorUrl: _resolveUrlWithBase(href, baseUrl),
+              authorId: authorId,
+              count: count,
+            ),
+          );
+        }
+      }
+    }
+
+    final items = _parseVideoCardsStatic(html, baseUrl, parsed: doc);
+    final (totalPages, totalItems) = _parsePaginationInfoStatic(
+      doc,
+      summary,
+      page,
+      items.length,
+    );
+    return (
+      summary: summary,
+      users: users,
+      items: items,
+      totalPages: totalPages,
+      totalItems: totalItems,
+    );
+  }
 
   /// 从 HTML 页面中解析总页数与总条目数
-  (int totalPages, int totalItems) _parsePaginationInfo(
+  static (int totalPages, int totalItems) _parsePaginationInfoStatic(
     dynamic doc,
     String? summaryText,
     int currentPage,
@@ -1765,21 +1999,18 @@ class Site91Source implements VideoSource {
     int totalItems = 0;
     int totalPages = 1;
 
-    // 1. 从 summary 文本提取，如：“66” 的搜索结果共计380个视频，第1/16页
     if (summaryText != null && summaryText.isNotEmpty) {
-      final itemsMatch = RegExp(r'共计\s*(\d+)\s*个视频').firstMatch(summaryText);
+      final itemsMatch = _paginationItemsRegex.firstMatch(summaryText);
       if (itemsMatch != null) {
         totalItems = int.tryParse(itemsMatch.group(1)!) ?? 0;
       }
 
-      final pageMatch = RegExp(r'第\s*(\d+)\s*/\s*(\d+)\s*页')
-          .firstMatch(summaryText);
+      final pageMatch = _paginationPageRegex.firstMatch(summaryText);
       if (pageMatch != null) {
         totalPages = int.tryParse(pageMatch.group(2)!) ?? 1;
       }
     }
 
-    // 2. 检查 ul.pagination 中的页码兜底
     try {
       final pageLinks = doc.querySelectorAll('ul.pagination li.page-item');
       for (final li in pageLinks) {
@@ -1791,7 +2022,7 @@ class Site91Source implements VideoSource {
         final a = li.querySelector('a');
         if (a != null) {
           final href = a.attributes['href'] ?? '';
-          final m = RegExp(r'[?&]page=(\d+)').firstMatch(href);
+          final m = _paginationHrefRegex.firstMatch(href);
           if (m != null) {
             final hp = int.tryParse(m.group(1)!);
             if (hp != null && hp > totalPages) {
@@ -1800,15 +2031,7 @@ class Site91Source implements VideoSource {
           }
         }
       }
-    } catch (e) {
-      // 分页兜底解析抛异常 → totalPages 停在 1，用户侧表现为「只有第 1 页、无法翻页」。
-      // 下游虽有一条 totalPages<=1 的诊断日志，但它分不清「选择器没匹配」与
-      // 「这里抛了异常」，故在此明确记录。控制流不变：仍走后面的兜底赋值。
-      AppLogger.w(
-        'Site91',
-        '分页兜底解析异常 page=$currentPage 本页条目=$currentItemCount: $e',
-      );
-    }
+    } catch (_) {}
 
     if (totalItems == 0 && currentItemCount > 0) {
       totalItems = totalPages > 1 ? totalPages * 24 : currentItemCount;
@@ -1816,22 +2039,6 @@ class Site91Source implements VideoSource {
 
     if (totalPages < currentPage && currentItemCount > 0) {
       totalPages = currentPage;
-    }
-
-    // 诊断：本页确实有内容却只解析出 1 页时，记录分页信息的实际来源。
-    // 若 summary 为 null 且 ul.pagination 条目为 0，说明两处选择器都已失配 —— 页码栏会退化成「第 1/1 页」而无法翻页。
-    if (totalPages <= 1 && currentItemCount > 0) {
-      int pageItemCount = 0;
-      try {
-        pageItemCount = doc
-            .querySelectorAll('ul.pagination li.page-item')
-            .length;
-      } catch (_) {}
-      AppLogger.i(
-        'Site91',
-        '分页仅解析出 1 页 —— summary=${summaryText ?? "null"}，'
-            'ul.pagination 条目 $pageItemCount 个，本页条目 $currentItemCount',
-      );
     }
 
     return (totalPages, totalItems);
@@ -1863,8 +2070,9 @@ class Site91Source implements VideoSource {
   /// 解析两次（取卡片 + 取分页），而 `html_parser.parse` 是主 isolate 上的
   /// 同步全量解析——实测首页 104KB 文档单次约 46ms、首屏 138ms。传入
   /// [parsed] 可省掉其中一次。传 null 时按 [html] 自行解析（保持原行为）。
-  List<VideoItem> _parseVideoCards(
-    String html, {
+  static List<VideoItem> _parseVideoCardsStatic(
+    String html,
+    String baseUrl, {
     String? defaultAuthor,
     dom.Document? parsed,
   }) {
@@ -1905,7 +2113,7 @@ class Site91Source implements VideoSource {
         continue;
       }
 
-      final fullUrl = _resolveUrl(href);
+      final fullUrl = _resolveUrlWithBase(href, baseUrl);
       if (!seen.add(fullUrl)) continue;
 
       // 1. 提取真实标题（避开时长标签 00:08:00 与筛选“全部”误当标题）
@@ -1914,7 +2122,7 @@ class Site91Source implements VideoSource {
       if (titleElem != null) {
         final t = titleElem.text.trim();
         if (t.isNotEmpty &&
-            !RegExp(r'^\d{1,2}:\d{2}').hasMatch(t) &&
+            !_leadingTimeRegex.hasMatch(t) &&
             t != '全部') {
           title = t;
         }
@@ -1933,7 +2141,7 @@ class Site91Source implements VideoSource {
           final t = a.text.trim();
           if (t.isNotEmpty &&
               t != '全部' &&
-              !RegExp(r'^\d{1,2}:\d{2}').hasMatch(t) &&
+              !_leadingTimeRegex.hasMatch(t) &&
               !t.contains('作者') &&
               !t.contains('播放') &&
               !t.contains('高清')) {
@@ -1951,10 +2159,9 @@ class Site91Source implements VideoSource {
       final bgElem = container.querySelector('[style*="background-image"]');
       if (bgElem != null) {
         final style = bgElem.attributes['style'] ?? '';
-        final m = RegExp(r"url\(['\x22]?([^'\x22\)]+)['\x22]?\)")
-            .firstMatch(style);
+        final m = _bgUrlRegex.firstMatch(style);
         if (m != null) {
-          thumbUrl = _resolveUrl(m.group(1)!);
+          thumbUrl = _resolveUrlWithBase(m.group(1)!, baseUrl);
         }
       }
       if (thumbUrl == null || thumbUrl.isEmpty) {
@@ -1965,7 +2172,7 @@ class Site91Source implements VideoSource {
               img.attributes['data-original'] ??
               img.attributes['src'];
           if (imgSrc != null && imgSrc.isNotEmpty) {
-            thumbUrl = _resolveUrl(imgSrc);
+            thumbUrl = _resolveUrlWithBase(imgSrc, baseUrl);
           }
         }
       }
@@ -1979,15 +2186,11 @@ class Site91Source implements VideoSource {
         durationStr = layerElem.text.trim();
       }
       if (durationStr == null || durationStr.isEmpty) {
-        final dm = RegExp(r'\b(\d{1,2}:\d{2}(?::\d{2})?)\b')
-            .firstMatch(container.text);
+        final dm = _durationRegex.firstMatch(container.text);
         durationStr = dm?.group(1);
       }
 
       // 4. 提取作者 UP 主（优先解析卡片真实作者，降级使用匿名）
-      //
-      // 作者链接有两种形式：`/author/xxx`（视频频道）与 `/dashen/xxx`（精品/vod 频道）。
-      // 只认前者时，精品频道的 24/24 张卡片全部取不到作者，会统一降级成「匿名」。
       String? author;
       final authorElem = container.querySelector(
         'a[href*="/author/"], a[href*="/dashen/"], span[class*=author], span[class*=user]',
@@ -1998,28 +2201,23 @@ class Site91Source implements VideoSource {
 
       final cText = container.text;
       if (author == null) {
-        final am = RegExp(r'(?:作者|UP主)[：:]?\s*(\S+)').firstMatch(cText);
+        final am = _authorTextRegex.firstMatch(cText);
         if (am != null) {
           author = am.group(1);
         }
       }
-      author ??= '匿名';
+      author ??= defaultAuthor ?? '匿名';
 
       // 5. 提取播放量与发布时间
       String? viewsStr;
       String? dateStr;
 
-      final vm = RegExp(r'([\d\.]+\s*[kKwW万]?)\s*(?:次播放|次观看|次|views)')
-          .firstMatch(cText);
+      final vm = _viewsRegex.firstMatch(cText);
       if (vm != null) {
         viewsStr = '${vm.group(1)}次';
       }
 
-      // 日期：绝对日期（2026-09-28 / 2026/09/28）与相对日期（4小时前、12月前、1年前）。
-      // 旧规则只认到「小时/天/分钟/秒前」，会把 `N月前` 形式的卡片全部丢掉日期。
-      final tm = RegExp(
-        r'(\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d+\s*(?:秒|分钟|小时|天|周|个月|月|年)前)',
-      ).firstMatch(cText);
+      final tm = _dateRegex.firstMatch(cText);
       if (tm != null) {
         dateStr = tm.group(1);
       }
@@ -2036,25 +2234,6 @@ class Site91Source implements VideoSource {
           viewsStr: viewsStr ?? '1.2万次',
           publishedAt: dateStr,
         ),
-      );
-    }
-
-    // 诊断：请求成功却一条都没解析出来时，留下足以定位问题的证据。
-    // 判读方式：候选容器命中 0 个 → 容器选择器失配；链接样本与 [_videoLinkPattern] 不匹配 → 链接正则失配；
-    // HTML 长度偏小（<2000）→ 多半是反爬质询页而非真实列表。
-    if (result.isEmpty && html.isNotEmpty) {
-      final sampleLinks = <String>[];
-      for (final a in doc.querySelectorAll('a[href]')) {
-        final h = a.attributes['href']?.trim() ?? '';
-        if (h.contains('view') && sampleLinks.length < 6) {
-          sampleLinks.add(h);
-        }
-      }
-      AppLogger.w(
-        'Site91',
-        '卡片解析为 0 条 —— HTML 长度 ${html.length}，'
-            '候选容器命中 ${containers.length} 个，'
-            '含 view 的链接样本: $sampleLinks',
       );
     }
 
@@ -2212,30 +2391,24 @@ class Site91Source implements VideoSource {
   }
 
   String? _extractStreamUrlFromHtml(String html) {
-    final videoTag = RegExp(
-      r'<video\b[^>]*>',
-      caseSensitive: false,
-    ).firstMatch(html)?.group(0);
+    final videoIndex = html.indexOf('<video');
+    final scanWindow = videoIndex >= 0
+        ? html.substring(
+            videoIndex,
+            (videoIndex + 4096).clamp(0, html.length),
+          )
+        : html;
+    final videoTag = _videoTagRegex.firstMatch(scanWindow)?.group(0);
     final dataSrc = videoTag == null
         ? null
-        : RegExp(
-            r'''\bdata-src\s*=\s*(["'])(.*?)\1''',
-            caseSensitive: false,
-          ).firstMatch(videoTag)?.group(2);
+        : _dataSrcRegex.firstMatch(videoTag)?.group(2);
     final source =
         dataSrc ??
-        (videoTag == null
-            ? null
-            : RegExp(
-                r'''\bsrc\s*=\s*(["'])(.*?)\1''',
-                caseSensitive: false,
-              ).firstMatch(videoTag)?.group(2));
+        (videoTag == null ? null : _srcRegex.firstMatch(videoTag)?.group(2));
     final candidate =
         source ??
-        RegExp(
-          r'''https?://[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*''',
-          caseSensitive: false,
-        ).firstMatch(html)?.group(0);
+        _streamUrlRegex.firstMatch(scanWindow)?.group(0) ??
+        (videoIndex >= 0 ? _streamUrlRegex.firstMatch(html)?.group(0) : null);
     final cleaned = candidate?.replaceAll('&amp;', '&').trim();
     return cleaned == null || cleaned.isEmpty ? null : _resolveUrl(cleaned);
   }
@@ -2244,8 +2417,18 @@ class Site91Source implements VideoSource {
     String detailUrl,
     String html, [
     String? knownStreamUrl,
-  ]) async {
-    final doc = await _parseDocumentInBackground(html);
+  ]) {
+    final base = _baseUrl;
+    return _runParseDetailHtmlStatic(detailUrl, html, base, knownStreamUrl);
+  }
+
+  static VideoDetail _parseDetailHtmlStatic(
+    String detailUrl,
+    String html,
+    String baseUrl, [
+    String? knownStreamUrl,
+  ]) {
+    final doc = html_parser.parse(html);
 
     // 1. 尝试从 video 标签获取 data-src 或 src，或者回退正则匹配 M3U8/MP4
     final videoTag = doc.querySelector('video#video-play, video');
@@ -2255,16 +2438,11 @@ class Site91Source implements VideoSource {
         videoTag?.attributes['src'];
 
     if (m3u8Url == null || m3u8Url.trim().isEmpty) {
-      final m3u8Regex = RegExp(r'https?://[^"\s<>]+\.(m3u8|mp4)[^"\s<>]*');
-      m3u8Url = m3u8Regex.firstMatch(html)?.group(0);
+      m3u8Url = _streamUrlRegex.firstMatch(html)?.group(0);
     }
 
     if (m3u8Url != null) {
-      m3u8Url = m3u8Url.replaceAll('&amp;', '&');
-      m3u8Url = _resolveUrl(m3u8Url);
-      AppLogger.i('Site91', '✓ 成功提取视频流地址: $m3u8Url');
-    } else {
-      AppLogger.w('Site91', '⚠ 详情页未能找到视频流地址');
+      m3u8Url = _resolveUrlWithBase(m3u8Url.replaceAll('&amp;', '&'), baseUrl);
     }
 
     // 2. 标题多级提取与清洗
@@ -2290,22 +2468,18 @@ class Site91Source implements VideoSource {
     }
 
     title = title
-        .replaceAll(RegExp(r'[/:*?"<>|\\]'), '_')
-        .replaceAll(RegExp(r'\s+'), ' ')
+        .replaceAll(_titleSanitizeRegex, '_')
+        .replaceAll(_multiSpaceRegex, ' ')
         .trim();
 
     // 3. 发布日期多级提取
     String? dateStr;
-    final tm = RegExp(
-      r'(\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d+\s*(?:秒|分钟|小时|天|周|个月|月|年)前)',
-    ).firstMatch(html);
+    final tm = _dateRegex.firstMatch(html);
     if (tm != null) {
       dateStr = tm.group(1);
     }
 
     // 4. 提取作者 UP 主与播放量
-    // 精品频道（/vod/view/、/videos/view/）的作者链接是 `/dashen/xxx` 而非 `/author/xxx`，
-    // 只认后者会一律回退成「官方UP主」。
     var author = '官方UP主';
     final authorElem = doc.querySelector(
       'a[href*="/author/"], a[href*="/dashen/"]',
@@ -2315,22 +2489,17 @@ class Site91Source implements VideoSource {
     }
 
     String? viewsStr;
-    final vm = RegExp(r'([\d\.]+\s*[kKwW万]?)\s*(?:次播放|次观看|次|views)')
-        .firstMatch(html);
+    final vm = _viewsRegex.firstMatch(html);
     if (vm != null) {
       viewsStr = '${vm.group(1)}次播放';
     }
 
     // 5. 提取相关推荐视频 (Related Videos)
-    final allCards = _parseVideoCards(html, parsed: doc);
+    final allCards = _parseVideoCardsStatic(html, baseUrl, parsed: doc);
     final relatedVideos = allCards
         .where((item) => item.detailUrl != detailUrl)
         .take(20)
         .toList();
-    AppLogger.i(
-      'Site91',
-      '详情解析完成 -> 标题: $title, 日期: $dateStr, UP主: $author, 相关推荐: ${relatedVideos.length}条',
-    );
 
     final updatedVideo = VideoItem(
       id: detailUrl,
@@ -2343,14 +2512,13 @@ class Site91Source implements VideoSource {
       durationStr: '12:00',
     );
 
-    final detail = VideoDetail(
+    return VideoDetail(
       video: updatedVideo,
       variants: m3u8Url != null
           ? [VideoVariant(label: '原画 (Auto)', url: m3u8Url)]
           : const [],
       relatedVideos: relatedVideos,
     );
-    return detail;
   }
 
   void _rememberDetail(String detailUrl, VideoDetail detail) {
@@ -2363,16 +2531,18 @@ class Site91Source implements VideoSource {
     _detailCacheTime[detailUrl] = DateTime.now();
   }
 
-  String _resolveUrl(String path) {
+  String _resolveUrl(String path) => _resolveUrlWithBase(path, _baseUrl);
+
+  static String _resolveUrlWithBase(String path, String baseUrl) {
     late final String resolved;
     if (path.startsWith('//')) {
       resolved = 'https:$path';
     } else if (path.startsWith('http://') || path.startsWith('https://')) {
       resolved = path;
     } else if (path.startsWith('/')) {
-      resolved = '$_baseUrl$path';
+      resolved = '$baseUrl$path';
     } else {
-      resolved = '$_baseUrl/$path';
+      resolved = '$baseUrl/$path';
     }
     return _normalizeVideoPageUrl(resolved);
   }

@@ -93,7 +93,7 @@ class Site91MdSource implements VideoSource {
 
   Timer? _diskFlushTimer;
   final Map<String, String> _pendingDiskWrites = <String, String>{};
-  bool _diskCacheLoaded = false;
+  Future<void>? _diskCacheLoadFuture;
 
   /// 在应用退出前调用，把待写入的缓存落盘（非接口成员，按需调用）。
   Future<void> flushCacheNow() async {
@@ -116,39 +116,70 @@ class Site91MdSource implements VideoSource {
     return DateTime.now().isBefore(safeUntil);
   }
 
-  Future<void> _ensureDiskCacheLoaded() async {
-    if (_diskCacheLoaded) return;
-    _diskCacheLoaded = true;
+  Future<void> _ensureDiskCacheLoaded() =>
+      _diskCacheLoadFuture ??= _loadDiskCacheCore();
+
+  Future<void> _loadDiskCacheCore() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final keys = prefs
-          .getKeys()
-          .where((k) => k.startsWith(_diskCacheKeyPrefix))
-          .toList();
-      for (final key in keys) {
+      final rawEntries = <String, String>{};
+      for (final key in prefs.getKeys()) {
+        if (!key.startsWith(_diskCacheKeyPrefix)) continue;
         final raw = prefs.getString(key);
-        if (raw == null || raw.isEmpty) continue;
-        try {
-          final inflated = utf8.decode(
-            gzip.decode(base64Decode(raw)),
-            allowMalformed: true,
-          );
-          final url = utf8.decode(
-            base64Url.decode(key.substring(_diskCacheKeyPrefix.length)),
-          );
-          // 详情页含带签名的播放地址，重启后不还原，避免用到过期 token。
-          if (_isVideoDetailUrl(url)) {
-            await prefs.remove(key);
-            continue;
-          }
-          _htmlCache[url] = (html: inflated, at: DateTime.now());
-        } catch (_) {
-          unawaited(prefs.remove(key));
-        }
+        if (raw != null && raw.isNotEmpty) rawEntries[key] = raw;
+      }
+      if (rawEntries.isEmpty) return;
+      final decoded = await Isolate.run(
+        () => _inflateDiskCacheEntries(rawEntries),
+      );
+      final now = DateTime.now();
+      for (final entry in decoded.entries.entries) {
+        _htmlCache.putIfAbsent(entry.key, () => (html: entry.value, at: now));
+      }
+      for (final key in decoded.keysToRemove) {
+        unawaited(prefs.remove(key));
       }
     } catch (e) {
       AppLogger.w('Site91Md', '载入磁盘缓存失败: $e');
     }
+  }
+
+  static ({Map<String, String> entries, List<String> keysToRemove})
+  _inflateDiskCacheEntries(Map<String, String> rawEntries) {
+    final entries = <String, String>{};
+    final keysToRemove = <String>[];
+    for (final entry in rawEntries.entries) {
+      try {
+        final url = utf8.decode(
+          base64Url.decode(entry.key.substring(_diskCacheKeyPrefix.length)),
+        );
+        // 详情页含带签名的播放地址，重启后不还原，避免用到过期 token。
+        if (_videoLinkPattern.hasMatch(url)) {
+          keysToRemove.add(entry.key);
+          continue;
+        }
+        final inflated = utf8.decode(
+          gzip.decode(base64Decode(entry.value)),
+          allowMalformed: true,
+        );
+        entries[url] = inflated;
+      } catch (_) {
+        keysToRemove.add(entry.key);
+      }
+    }
+    return (entries: entries, keysToRemove: keysToRemove);
+  }
+
+  static Map<String, String> _deflateDiskCacheEntries(
+    Map<String, String> batch,
+  ) {
+    final compressed = <String, String>{};
+    for (final entry in batch.entries) {
+      compressed[entry.key] = base64Encode(
+        gzip.encode(utf8.encode(entry.value)),
+      );
+    }
+    return compressed;
   }
 
   void _scheduleDiskFlush() {
@@ -163,10 +194,12 @@ class Site91MdSource implements VideoSource {
     final batch = Map<String, String>.of(_pendingDiskWrites);
     _pendingDiskWrites.clear();
     try {
+      final compressedMap = await Isolate.run(
+        () => _deflateDiskCacheEntries(batch),
+      );
       final prefs = await SharedPreferences.getInstance();
-      for (final entry in batch.entries) {
-        final compressed = base64Encode(gzip.encode(utf8.encode(entry.value)));
-        await prefs.setString(entry.key, compressed);
+      for (final entry in compressedMap.entries) {
+        await prefs.setString(entry.key, entry.value);
       }
       final allKeys = prefs
           .getKeys()
@@ -209,16 +242,24 @@ class Site91MdSource implements VideoSource {
         !_backgroundRevalidations.add(url)) {
       return;
     }
-    unawaited(() async {
+    late final Future<String> task;
+    task = () async {
       try {
         final fresh = await _requestOverNetwork(url, <String>{}, true);
         if (fresh.isNotEmpty) _rememberHtml(url, fresh);
+        return fresh;
       } catch (e) {
         AppLogger.d('Site91Md', '后台刷新 $url 失败（忽略）: $e');
+        return '';
       } finally {
         _backgroundRevalidations.remove(url);
+        if (identical(_inFlightRequests[url], task)) {
+          _inFlightRequests.remove(url);
+        }
       }
-    }());
+    }();
+    _inFlightRequests[url] = task;
+    unawaited(task);
   }
 
   /// 当前生效的站点根地址（含 scheme，无结尾斜杠）。
@@ -382,8 +423,18 @@ class Site91MdSource implements VideoSource {
     _notifyDomainChanged(previous, automatic: false);
   }
 
+  void clearHtmlCache() {
+    _htmlCache.clear();
+    _detailCache.clear();
+    _detailCacheTime.clear();
+    _inFlightRequests.clear();
+  }
+
   void _notifyDomainChanged(String previous, {required bool automatic}) {
     if (_baseUrl.isEmpty || _baseUrl == previous) return;
+    if (previous.isNotEmpty) {
+      clearHtmlCache();
+    }
     try {
       onDomainChanged?.call(previous, _baseUrl, automatic);
     } catch (e) {
@@ -632,26 +683,7 @@ class Site91MdSource implements VideoSource {
         (() async {
           await restoreSelectedDomain();
           final html = await _request('$_baseUrl/', null, refresh);
-          final doc = await _parseDocumentInBackground(html);
-          final nav = doc.querySelector('.detail_left, nav, aside, .sidebar');
-          final anchors = (nav ?? doc).querySelectorAll(
-            'a[href*="/vod/type/id/"]',
-          );
-          final list = <VideoCategory>[];
-          final seen = <String>{};
-          for (final a in anchors) {
-            final href = a.attributes['href']?.trim() ?? '';
-            final match = RegExp(r'/vod/type/id/(\d+)').firstMatch(href);
-            final name = a.text.trim();
-            if (match == null || name.isEmpty || !seen.add(match.group(1)!)) {
-              continue;
-            }
-            final uri = Uri.tryParse(href);
-            final path = uri?.path ?? href;
-            list.add(
-              VideoCategory(id: match.group(1)!, name: name, path: path),
-            );
-          }
+          final list = await _parseCategoriesInBackground(html);
           if (list.isEmpty) throw StateError('未找到网站栏目，请刷新或切换内容域名');
           _videoCategories = list;
           _categoriesLoaded = true;
@@ -660,6 +692,30 @@ class Site91MdSource implements VideoSource {
         });
     _categoryRequest = request;
     return request;
+  }
+
+  static Future<List<VideoCategory>> _parseCategoriesInBackground(String html) =>
+      Isolate.run(() => _parseCategoriesStatic(html));
+
+  static List<VideoCategory> _parseCategoriesStatic(String html) {
+    final doc = html_parser.parse(html);
+    final nav = doc.querySelector('.detail_left, nav, aside, .sidebar');
+    final anchors = (nav ?? doc).querySelectorAll('a[href*="/vod/type/id/"]');
+    final list = <VideoCategory>[];
+    final seen = <String>{};
+    final idRe = RegExp(r'/vod/type/id/(\d+)');
+    for (final a in anchors) {
+      final href = a.attributes['href']?.trim() ?? '';
+      final match = idRe.firstMatch(href);
+      final name = a.text.trim();
+      if (match == null || name.isEmpty || !seen.add(match.group(1)!)) {
+        continue;
+      }
+      final uri = Uri.tryParse(href);
+      final path = uri?.path ?? href;
+      list.add(VideoCategory(id: match.group(1)!, name: name, path: path));
+    }
+    return list;
   }
 
   @override
@@ -689,13 +745,7 @@ class Site91MdSource implements VideoSource {
     }
     try {
       final html = await _request('$_baseUrl/');
-      final doc = await _parseDocumentInBackground(html);
-      final list = <String>[];
-      for (final a in doc.querySelectorAll('a[href*="wd="]')) {
-        final kw = a.text.trim();
-        if (kw.isNotEmpty && !list.contains(kw)) list.add(kw);
-        if (list.length >= 36) break;
-      }
+      final list = await Isolate.run(() => _parseHotKeywordsStatic(html));
       if (list.isNotEmpty) {
         _cachedHotKeywords = list;
         return list;
@@ -705,6 +755,17 @@ class Site91MdSource implements VideoSource {
     }
     _cachedHotKeywords = defaultHotKeywords;
     return defaultHotKeywords;
+  }
+
+  static List<String> _parseHotKeywordsStatic(String html) {
+    final doc = html_parser.parse(html);
+    final list = <String>[];
+    for (final a in doc.querySelectorAll('a[href*="wd="]')) {
+      final kw = a.text.trim();
+      if (kw.isNotEmpty && !list.contains(kw)) list.add(kw);
+      if (list.length >= 36) break;
+    }
+    return list;
   }
 
   // ---------------------------------------------------------------------------
@@ -748,16 +809,24 @@ class Site91MdSource implements VideoSource {
         '获取频道 [$channel] 分类 [$categoryPath] 第 $page 页 ($targetUrl)',
       );
       final html = await _request(targetUrl);
-      final doc = await _parseDocumentInBackground(html);
-      final items = _parseVideoCards(html, parsed: doc);
-      final totalPages = _parseTotalPages(doc, page, items.length);
+      final baseUrl = _baseUrl;
+      final parsed = await Isolate.run(
+        () => _parseChannelPageStatic(html, baseUrl, page),
+      );
+      if (parsed.items.isEmpty && html.isNotEmpty) {
+        AppLogger.w(
+          'Site91Md',
+          '卡片解析为 0 条 —— HTML 长度 ${html.length}，'
+              'div.video-item 命中 ${parsed.matchedContainers} 个',
+        );
+      }
 
       return VideoPage(
-        items: items,
+        items: parsed.items,
         page: page,
-        totalPages: totalPages,
-        totalItems: items.length,
-        hasMore: page < totalPages,
+        totalPages: parsed.totalPages,
+        totalItems: parsed.items.length,
+        hasMore: page < parsed.totalPages,
       );
     } catch (e, stack) {
       AppLogger.e('Site91Md', '获取频道 [$channel] 第 $page 页失败: $e', e, stack);
@@ -782,16 +851,35 @@ class Site91MdSource implements VideoSource {
         .toString();
   }
 
-  int _parseTotalPages(dom.Document doc, int currentPage, int itemCount) {
+  static ({List<VideoItem> items, int totalPages, int matchedContainers})
+  _parseChannelPageStatic(String html, String baseUrl, int page) {
+    if (html.isEmpty) {
+      return (items: const <VideoItem>[], totalPages: 1, matchedContainers: 0);
+    }
+    final doc = html_parser.parse(html);
+    final cards = _parseVideoCardsStatic(doc, baseUrl);
+    final totalPages = _parseTotalPagesStatic(doc, page, cards.items.length);
+    return (
+      items: cards.items,
+      totalPages: totalPages,
+      matchedContainers: cards.matchedContainers,
+    );
+  }
+
+  static int _parseTotalPagesStatic(
+    dom.Document doc,
+    int currentPage,
+    int itemCount,
+  ) {
     var totalPages = 1;
     try {
+      final pathPageRe = RegExp(r'/page/(\d+)(?:/|\.html)');
+      final queryPageRe = RegExp(r'[?&]page=(\d+)');
       for (final a in doc.querySelectorAll(
         'a[href*="/page/"], a[href*="page="]',
       )) {
         final href = a.attributes['href'] ?? '';
-        final m =
-            RegExp(r'/page/(\d+)(?:/|\.html)').firstMatch(href) ??
-            RegExp(r'[?&]page=(\d+)').firstMatch(href);
+        final m = pathPageRe.firstMatch(href) ?? queryPageRe.firstMatch(href);
         if (m != null) {
           final p = int.tryParse(m.group(1)!);
           if (p != null && p > totalPages) totalPages = p;
@@ -812,21 +900,21 @@ class Site91MdSource implements VideoSource {
   /// 详情页链接：`/index.php/vod/play/id/<id>/sid/1/nid/1.html`。
   static final RegExp _videoLinkPattern = RegExp(r'/vod/play/id/(\d+)/');
 
-  List<VideoItem> _parseVideoCards(
-    String html, {
-    dom.Document? parsed,
+  static ({List<VideoItem> items, int matchedContainers})
+  _parseVideoCardsStatic(
+    dom.Document doc,
+    String baseUrl, {
     bool searchResults = false,
   }) {
-    if (html.isEmpty && parsed == null) return const <VideoItem>[];
-    final doc = parsed ?? html_parser.parse(html);
     final result = <VideoItem>[];
     final seen = <String>{};
-
-    for (final container in doc.querySelectorAll(
+    final containers = doc.querySelectorAll(
       searchResults
           ? '.detail_right_div li'
           : 'div.video-item, .detail_right_div li, .sugetVideo li',
-    )) {
+    );
+
+    for (final container in containers) {
       dom.Element? videoLink;
       for (final a in container.querySelectorAll('a[href]')) {
         final h = a.attributes['href']?.trim() ?? '';
@@ -838,7 +926,7 @@ class Site91MdSource implements VideoSource {
       if (videoLink == null) continue;
 
       final href = videoLink.attributes['href']?.trim() ?? '';
-      final fullUrl = _resolveUrl(href);
+      final fullUrl = _resolveUrlWithBase(baseUrl, href);
       if (!searchResults && !seen.add(fullUrl)) continue;
 
       // 标题：优先 `.title`，回退 img 的 alt/title。
@@ -871,7 +959,9 @@ class Site91MdSource implements VideoSource {
             img.attributes['data-src'] ??
             img.attributes['data-original'] ??
             img.attributes['src'];
-        if (src != null && src.isNotEmpty) thumbUrl = _resolveUrl(src);
+        if (src != null && src.isNotEmpty) {
+          thumbUrl = _resolveUrlWithBase(baseUrl, src);
+        }
       }
 
       final dateStr = container.querySelector('.time, i')?.text.trim();
@@ -891,14 +981,14 @@ class Site91MdSource implements VideoSource {
       );
     }
 
-    if (result.isEmpty && html.isNotEmpty) {
-      AppLogger.w(
-        'Site91Md',
-        '卡片解析为 0 条 —— HTML 长度 ${html.length}，'
-            'div.video-item 命中 ${doc.querySelectorAll('div.video-item, .detail_right_div li, .sugetVideo li').length} 个',
-      );
-    }
-    return result;
+    final matchedContainers = result.isEmpty && searchResults
+        ? doc
+              .querySelectorAll(
+                'div.video-item, .detail_right_div li, .sugetVideo li',
+              )
+              .length
+        : containers.length;
+    return (items: result, matchedContainers: matchedContainers);
   }
 
   // ---------------------------------------------------------------------------
@@ -919,36 +1009,71 @@ class Site91MdSource implements VideoSource {
           .replace(queryParameters: {'wd': kw, 'page': '$page'});
       // Search must use the current server response, never stale disk HTML.
       final html = await _request(uri.toString(), null, true);
-      final doc = await _parseDocumentInBackground(html);
-      if (doc.querySelector('.detail_right_div') == null) {
+      final baseUrl = _baseUrl;
+      final parsed = await Isolate.run(
+        () => _parseSearchPageStatic(html, baseUrl, page),
+      );
+      if (!parsed.hasContainer) {
         throw const FormatException('官网搜索页面格式异常，请重试');
       }
-      final items = _parseVideoCards(html, parsed: doc, searchResults: true);
-      final pagination = doc.querySelector('.nextPage');
-      var totalPages = page;
-      if (pagination != null) {
-        for (final anchor in pagination.querySelectorAll('a[href]')) {
-          final href = anchor.attributes['href'] ?? '';
-          if (!href.contains('/vod/search')) continue;
-          final match =
-              RegExp(r'/page/(\d+)(?:/|\.html)').firstMatch(href) ??
-              RegExp(r'[?&]page=(\d+)').firstMatch(href);
-          final target = match == null ? null : int.tryParse(match.group(1)!);
-          if (target != null && target > totalPages) totalPages = target;
-        }
+      if (parsed.items.isEmpty && html.isNotEmpty) {
+        AppLogger.w(
+          'Site91Md',
+          '卡片解析为 0 条 —— HTML 长度 ${html.length}，'
+              'div.video-item 命中 ${parsed.matchedContainers} 个',
+        );
       }
       return VideoPage(
-        items: items,
+        items: parsed.items,
         page: page,
-        totalPages: totalPages,
-        totalItems: items.length,
-        hasMore: page < totalPages,
+        totalPages: parsed.totalPages,
+        totalItems: parsed.items.length,
+        hasMore: page < parsed.totalPages,
         summary: kw,
       );
     } catch (e, stack) {
       AppLogger.e('Site91Md', '搜索出错: $e', e, stack);
       rethrow;
     }
+  }
+
+  static ({
+    bool hasContainer,
+    List<VideoItem> items,
+    int totalPages,
+    int matchedContainers,
+  })
+  _parseSearchPageStatic(String html, String baseUrl, int page) {
+    final doc = html_parser.parse(html);
+    if (doc.querySelector('.detail_right_div') == null) {
+      return (
+        hasContainer: false,
+        items: const <VideoItem>[],
+        totalPages: page,
+        matchedContainers: 0,
+      );
+    }
+    final cards = _parseVideoCardsStatic(doc, baseUrl, searchResults: true);
+    final pagination = doc.querySelector('.nextPage');
+    var totalPages = page;
+    if (pagination != null) {
+      final pathPageRe = RegExp(r'/page/(\d+)(?:/|\.html)');
+      final queryPageRe = RegExp(r'[?&]page=(\d+)');
+      for (final anchor in pagination.querySelectorAll('a[href]')) {
+        final href = anchor.attributes['href'] ?? '';
+        if (!href.contains('/vod/search')) continue;
+        final match =
+            pathPageRe.firstMatch(href) ?? queryPageRe.firstMatch(href);
+        final target = match == null ? null : int.tryParse(match.group(1)!);
+        if (target != null && target > totalPages) totalPages = target;
+      }
+    }
+    return (
+      hasContainer: true,
+      items: cards.items,
+      totalPages: totalPages,
+      matchedContainers: cards.matchedContainers,
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -1017,7 +1142,14 @@ class Site91MdSource implements VideoSource {
         return null;
       }
 
-      final info = _parsePlayerInfo(html);
+      final baseUrl = _baseUrl;
+      final parsed = await Isolate.run(
+        () => _parseDetailPageStatic(html, baseUrl),
+      );
+      if (parsed.jsonError != null) {
+        AppLogger.w('Site91Md', 'player_aaaa JSON 解析失败: ${parsed.jsonError}');
+      }
+      final info = parsed.info;
       if (info == null) {
         AppLogger.w('Site91Md', '详情页未找到 player_aaaa 内嵌 JSON');
         return null;
@@ -1027,25 +1159,27 @@ class Site91MdSource implements VideoSource {
       // 由播放页显示「该源加密暂不支持」，绝不静默返回空。
       final streamUrl = _resolveStreamUrl(info, detailUrl);
 
-      final doc = await _parseDocumentInBackground(html);
-      final titleFromPage =
-          doc.querySelector('span.title, .vod-title')?.text.trim() ??
-          doc.querySelector('h1')?.text.trim() ??
-          '';
       final title = (info['vod_data'] is Map)
           ? (info['vod_data']['vod_name']?.toString().trim() ?? '')
           : '';
+      if (parsed.relatedVideos.isEmpty && html.isNotEmpty) {
+        AppLogger.w(
+          'Site91Md',
+          '卡片解析为 0 条 —— HTML 长度 ${html.length}，'
+              'div.video-item 命中 ${parsed.matchedContainers} 个',
+        );
+      }
 
       final video = VideoItem(
         id: detailUrl,
-        title: title.isEmpty ? titleFromPage : title,
+        title: title.isEmpty ? parsed.titleFromPage : title,
         author: '91麻豆',
         hlsUrl: streamUrl ?? '',
         detailUrl: detailUrl,
       );
       final detail = VideoDetail(
         video: video,
-        relatedVideos: _parseVideoCards(html, parsed: doc),
+        relatedVideos: parsed.relatedVideos,
         variants: streamUrl != null
             ? <VideoVariant>[VideoVariant(label: '原画 (Auto)', url: streamUrl)]
             : const <VideoVariant>[],
@@ -1059,21 +1193,56 @@ class Site91MdSource implements VideoSource {
     }
   }
 
+  static ({
+    Map<String, dynamic>? info,
+    String? jsonError,
+    String titleFromPage,
+    List<VideoItem> relatedVideos,
+    int matchedContainers,
+  })
+  _parseDetailPageStatic(String html, String baseUrl) {
+    final playerInfo = _parsePlayerInfoStatic(html);
+    if (playerInfo.info == null) {
+      return (
+        info: null,
+        jsonError: playerInfo.error,
+        titleFromPage: '',
+        relatedVideos: const <VideoItem>[],
+        matchedContainers: 0,
+      );
+    }
+    final doc = html_parser.parse(html);
+    final titleFromPage =
+        doc.querySelector('span.title, .vod-title')?.text.trim() ??
+        doc.querySelector('h1')?.text.trim() ??
+        '';
+    final cards = _parseVideoCardsStatic(doc, baseUrl);
+    return (
+      info: playerInfo.info,
+      jsonError: playerInfo.error,
+      titleFromPage: titleFromPage,
+      relatedVideos: cards.items,
+      matchedContainers: cards.matchedContainers,
+    );
+  }
+
   /// 解析页内 `player_aaaa` 后的 JSON 对象。用括号配平扫描，避免正则贪婪截断。
   ///
   /// 字符比较一律走 [String.codeUnitAt]：既避免在源码里写花括号字面量，
   /// 也让「是否处于字符串内 / 是否转义」的判定更明确。
-  Map<String, dynamic>? _parsePlayerInfo(String html) {
+  static ({Map<String, dynamic>? info, String? error}) _parsePlayerInfoStatic(
+    String html,
+  ) {
     const codeQuote = 0x22; // 双引号
     const codeBackslash = 0x5C; // 反斜杠
     const codeOpenBrace = 0x7B; // 左花括号
     const codeCloseBrace = 0x7D; // 右花括号
 
     final m = RegExp(r'player_aaaa\s*=\s*').firstMatch(html);
-    if (m == null) return null;
+    if (m == null) return (info: null, error: null);
     final start = m.end;
     if (start >= html.length || html.codeUnitAt(start) != codeOpenBrace) {
-      return null;
+      return (info: null, error: null);
     }
     var depth = 0;
     var inString = false;
@@ -1100,16 +1269,20 @@ class Site91MdSource implements VideoSource {
           final raw = html.substring(start, i + 1);
           try {
             final decoded = jsonDecode(raw);
-            if (decoded is Map<String, dynamic>) return decoded;
-            if (decoded is Map) return Map<String, dynamic>.from(decoded);
+            if (decoded is Map<String, dynamic>) {
+              return (info: decoded, error: null);
+            }
+            if (decoded is Map) {
+              return (info: Map<String, dynamic>.from(decoded), error: null);
+            }
           } catch (e) {
-            AppLogger.w('Site91Md', 'player_aaaa JSON 解析失败: $e');
+            return (info: null, error: '$e');
           }
-          return null;
+          return (info: null, error: null);
         }
       }
     }
-    return null;
+    return (info: null, error: null);
   }
 
   /// 按 `encrypt` 解析出真正的 m3u8 地址。解不出返回 null 且记录明确原因。
@@ -1155,18 +1328,19 @@ class Site91MdSource implements VideoSource {
     _detailCacheTime[detailUrl] = DateTime.now();
   }
 
-  Future<dom.Document> _parseDocumentInBackground(String html) =>
-      Isolate.run(() => html_parser.parse(html));
+  String _resolveUrl(String path) => _resolveUrlWithBase(_baseUrl, path);
 
-  String _resolveUrl(String path) {
+  static final RegExp _digitsOnlyRe = RegExp(r'^\d+$');
+
+  static String _resolveUrlWithBase(String baseUrl, String path) {
     if (path.isEmpty) return path;
     // 允许直接传纯数字 id（如 40636）—— 补成标准播放页地址。
-    if (RegExp(r'^\d+$').hasMatch(path)) {
-      return '$_baseUrl/index.php/vod/play/id/$path/sid/1/nid/1.html';
+    if (_digitsOnlyRe.hasMatch(path)) {
+      return '$baseUrl/index.php/vod/play/id/$path/sid/1/nid/1.html';
     }
     if (path.startsWith('//')) return 'https:$path';
     if (path.startsWith('http://') || path.startsWith('https://')) return path;
-    if (path.startsWith('/')) return '$_baseUrl$path';
-    return '$_baseUrl/$path';
+    if (path.startsWith('/')) return '$baseUrl$path';
+    return '$baseUrl/$path';
   }
 }

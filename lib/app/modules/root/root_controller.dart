@@ -1,11 +1,16 @@
 /// 根视图控制器：管理底部 Tab 页签索引及 91 / Hanime1 / PornHub 三版面切换。
 library;
 
+import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 
 import '../../data/sources/video_source.dart';
+import '../../services/preload_service.dart';
+import '../../services/smart_preload_service.dart';
 import '../../widgets/app_toast.dart';
-import '../home/home_controller.dart';
+import '../hanime1/hanime1_controller.dart';
+import '../pornhub/pornhub_controller.dart';
+import '../taiav/taiav_controller.dart';
 
 /// 四个独立版面。
 ///
@@ -15,8 +20,9 @@ import '../home/home_controller.dart';
 enum AppPlatform {
   site91('site91', '91 影视'),
   site91md('site91md', '91麻豆'),
-  hanime1('hanime1', 'Hanime1 动漫'),
-  pornHub('pornhub', 'PornHub');
+  hanime1('hanime1', 'Hanime1'),
+  pornHub('pornhub', 'PornHub'),
+  taiav('taiav', 'TaiAV');
 
   const AppPlatform(this.id, this.label);
 
@@ -50,33 +56,93 @@ class RootController extends GetxController {
   /// 是否为 91麻豆版面。
   bool get is91md => platform.value == AppPlatform.site91md;
 
+  /// 是否为 TaiAV 独立版面。
+  bool get isTaiav => platform.value == AppPlatform.taiav;
+
   void switchTab(int index) {
     if (index < 0 || index > (is91 ? 2 : 1)) return;
     currentIndex.value = index;
+    SmartPreloadService.instance.onContextChanged(platform.value, index);
+  }
+
+  int _activeTabFor(AppPlatform target) {
+    return switch (target) {
+      AppPlatform.site91 => currentIndex.value.clamp(0, 2),
+      AppPlatform.site91md => currentIndex.value.clamp(0, 1),
+      AppPlatform.hanime1 => Get.isRegistered<Hanime1Controller>()
+          ? Get.find<Hanime1Controller>().currentTabIndex.value
+          : 0,
+      AppPlatform.pornHub => Get.isRegistered<PornHubController>()
+          ? Get.find<PornHubController>().currentTabIndex.value
+          : 0,
+      AppPlatform.taiav => Get.isRegistered<TaiavController>()
+          ? Get.find<TaiavController>().currentTabIndex.value
+          : 0,
+    };
   }
 
   /// 切到指定版面。所有版面切换都走这一个入口，避免各写一套造成状态不同步。
-  void switchTo(AppPlatform target) {
+  late final PageController pageController = PageController(
+    initialPage: platform.value.index,
+  );
+  bool _isAnimating = false;
+
+  @override
+  void onClose() {
+    pageController.dispose();
+    super.onClose();
+  }
+
+  void onPageChanged(int idx) {
+    if (_isAnimating) return;
+    if (idx < 0 || idx >= AppPlatform.values.length) return;
+    switchTo(AppPlatform.values[idx], fromSwipe: true);
+  }
+
+  void switchTo(AppPlatform target, {bool fromSwipe = false}) {
+    if (target == platform.value) return;
     final source = SourceRegistry.byId(target.id);
     if (source == null) {
       AppToast.show('未注册内容源：${target.id}');
       return;
     }
+    final previousIndex = platform.value.index;
     platform.value = target;
     activePlatform.value = target.id;
     SourceRegistry.setActiveSource(source);
     Get.replace<VideoSource>(source);
+    PreloadService.instance.cancelBackgroundResolves();
     currentIndex.value = 0;
 
-    // 91 与 91麻豆 共用同一套「91 版面」（HomeView / HomeController），
-    // 必须把首页控制器的数据源切过去，否则会一直显示上一个源的内容。
-    // hanime1 / pornhub 各有独立主视图，不动 HomeController。
-    if ((target == AppPlatform.site91 || target == AppPlatform.site91md) &&
-        Get.isRegistered<HomeController>()) {
-      Get.find<HomeController>().switchSource(source);
+    // site91 与 site91md 现在各自拥有独立的 tagged HomeController，无需在此切换源。
+
+    if (!fromSwipe &&
+        pageController.hasClients &&
+        pageController.positions.length == 1) {
+      if ((target.index - previousIndex).abs() > 1) {
+        _isAnimating = true;
+        pageController.jumpToPage(target.index);
+        _isAnimating = false;
+      } else {
+        _isAnimating = true;
+        SmartPreloadService.instance.setPaused(true, 'swipe');
+        pageController
+            .animateToPage(
+              target.index,
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutCubic,
+            )
+            .whenComplete(() {
+              _isAnimating = false;
+              SmartPreloadService.instance.setPaused(false, 'swipe');
+            });
+      }
     }
 
-    AppToast.show('已切换到${target.label}');
+    SmartPreloadService.instance.onContextChanged(
+      target,
+      _activeTabFor(target),
+    );
   }
 
   /// 切回 91 影视版面

@@ -65,8 +65,18 @@ class AppendPaginationFooter extends StatelessWidget {
           child: Material(
             color: number == displayPage
                 ? Theme.of(context).colorScheme.primaryContainer
-                : Theme.of(context).colorScheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(12),
+                : Theme.of(context).colorScheme.surfaceContainerHigh,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: number == displayPage
+                  ? BorderSide(
+                      color: Theme.of(context).colorScheme.primary.withValues(
+                        alpha: 0.45,
+                      ),
+                      width: 1,
+                    )
+                  : BorderSide.none,
+            ),
             child: InkWell(
               borderRadius: BorderRadius.circular(12),
               onTap: loading || onJump == null
@@ -82,8 +92,11 @@ class AppendPaginationFooter extends StatelessWidget {
                   '$number',
                   style: TextStyle(
                     fontWeight: number == displayPage
-                        ? FontWeight.bold
-                        : FontWeight.normal,
+                        ? FontWeight.w700
+                        : FontWeight.w500,
+                    color: number == displayPage
+                        ? Theme.of(context).colorScheme.onPrimaryContainer
+                        : Theme.of(context).colorScheme.onSurface,
                   ),
                 ),
               ),

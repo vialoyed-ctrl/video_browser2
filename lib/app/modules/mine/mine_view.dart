@@ -49,17 +49,34 @@ class MineView extends StatelessWidget {
         padding: const EdgeInsets.symmetric(vertical: 10),
         children: [
           // 1. 用户简要信息卡片（本地单机模式）
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          Container(
+            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(AppRadius.lg),
+              border: Border.all(color: context.cCardBorder, width: 0.8),
+            ),
             child: Row(
               children: [
-                CircleAvatar(
-                  radius: 30,
-                  backgroundColor: theme.colorScheme.primaryContainer,
+                Container(
+                  width: 56,
+                  height: 56,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        theme.colorScheme.primary,
+                        theme.colorScheme.tertiary,
+                      ],
+                    ),
+                  ),
                   child: Icon(
-                    Icons.person,
-                    size: 36,
-                    color: theme.colorScheme.primary,
+                    Icons.person_rounded,
+                    size: 32,
+                    color: theme.colorScheme.onPrimary,
                   ),
                 ),
                 const SizedBox(width: 14),
@@ -71,7 +88,7 @@ class MineView extends StatelessWidget {
                         '本地用户',
                         style: TextStyle(
                           fontSize: 18,
-                          fontWeight: FontWeight.bold,
+                          fontWeight: FontWeight.w700,
                           color: theme.colorScheme.onSurface,
                         ),
                       ),
@@ -224,33 +241,7 @@ class MineView extends StatelessWidget {
             trailing: const Icon(Icons.chevron_right),
             onTap: () => _showManageFoldersSheet(context),
           ),
-          StatefulBuilder(
-            builder: (ctx, setState) {
-              return ListTile(
-                leading: const Icon(Icons.drive_file_move_outlined),
-                title: const Text('移动下载文件夹'),
-                subtitle: FutureBuilder<String?>(
-                  future: StoragePaths.getCustomPath(),
-                  builder: (context, snapshot) {
-                    final path = snapshot.data;
-                    return Text(
-                      path != null && path.isNotEmpty ? path : '系统默认目录',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12),
-                    );
-                  },
-                ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () async {
-                  await DownloadDirMigrator.selectAndMigrate(
-                    context,
-                    onDone: () => setState(() {}),
-                  );
-                },
-              );
-            },
-          ),
+          const _MoveDownloadFolderTile(),
           ListTile(
             leading: Icon(Icons.bolt_rounded, color: theme.colorScheme.primary),
             title: const Text('视频预加载与极速加载设置'),
@@ -306,7 +297,15 @@ class MineView extends StatelessWidget {
               isLabelVisible: badgeCount != null && badgeCount > 0,
               label: Text('$badgeCount'),
               backgroundColor: theme.colorScheme.primary,
-              child: Icon(icon, size: 26, color: theme.colorScheme.onSurface),
+              child: Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: context.cAccentSoft,
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(icon, size: 22, color: theme.colorScheme.primary),
+              ),
             ),
             const SizedBox(height: 6),
             Text(
@@ -337,7 +336,7 @@ class MineView extends StatelessWidget {
     return InkWell(
       onTap: onTap,
       onLongPress: onLongPress,
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: BorderRadius.circular(AppRadius.md),
       child: SizedBox(
         width: 170,
         child: Column(
@@ -345,7 +344,7 @@ class MineView extends StatelessWidget {
           children: [
             // 封面卡片 (16:10)
             ClipRRect(
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(AppRadius.md),
               child: AspectRatio(
                 aspectRatio: 16 / 10,
                 child: coverUrl != null && coverUrl.isNotEmpty
@@ -436,7 +435,7 @@ class MineView extends StatelessWidget {
           ),
         ],
       ),
-    );
+    ).whenComplete(controller.dispose);
   }
 
   void _showFolderActionDialog(BuildContext context, String folderName) {
@@ -1149,6 +1148,53 @@ class SubscriptionsListView extends StatelessWidget {
           },
         );
       }),
+    );
+  }
+}
+
+class _MoveDownloadFolderTile extends StatefulWidget {
+  const _MoveDownloadFolderTile();
+
+  @override
+  State<_MoveDownloadFolderTile> createState() =>
+      _MoveDownloadFolderTileState();
+}
+
+class _MoveDownloadFolderTileState extends State<_MoveDownloadFolderTile> {
+  late Future<String?> _pathFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _pathFuture = StoragePaths.getCustomPath();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      leading: const Icon(Icons.drive_file_move_outlined),
+      title: const Text('移动下载文件夹'),
+      subtitle: FutureBuilder<String?>(
+        future: _pathFuture,
+        builder: (context, snapshot) {
+          final path = snapshot.data;
+          return Text(
+            path != null && path.isNotEmpty ? path : '系统默认目录',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 12),
+          );
+        },
+      ),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: () async {
+        await DownloadDirMigrator.selectAndMigrate(
+          context,
+          onDone: () => setState(() {
+            _pathFuture = StoragePaths.getCustomPath();
+          }),
+        );
+      },
     );
   }
 }

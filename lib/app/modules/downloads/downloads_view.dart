@@ -183,10 +183,10 @@ class DownloadsView extends GetView<DownloadsController> {
                   const SizedBox(height: 8),
                   if (task.status == DownloadStatus.running) ...<Widget>[
                     ClipRRect(
-                      borderRadius: BorderRadius.circular(3),
+                      borderRadius: BorderRadius.circular(6),
                       child: LinearProgressIndicator(
                         value: task.progress,
-                        minHeight: 5,
+                        minHeight: 6,
                         backgroundColor: scheme.surfaceContainerHighest,
                       ),
                     ),

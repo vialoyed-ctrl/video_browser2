@@ -20,6 +20,151 @@ library;
 
 import 'package:flutter/material.dart';
 
+/// 统一圆角令牌。
+class AppRadius {
+  const AppRadius._();
+
+  static const double xs = 6.0;
+  static const double sm = 8.0;
+  static const double md = 12.0;
+  static const double lg = 16.0;
+  static const double xl = 24.0;
+  static const double pill = 999.0;
+}
+
+/// 统一间距令牌。
+class AppSpacing {
+  const AppSpacing._();
+
+  static const double xxs = 2.0;
+  static const double xs = 4.0;
+  static const double sm = 8.0;
+  static const double md = 12.0;
+  static const double lg = 16.0;
+  static const double xl = 24.0;
+  static const double xxl = 32.0;
+}
+
+/// 统一动效令牌。
+class AppMotion {
+  const AppMotion._();
+
+  static const Duration fast = Duration(milliseconds: 150);
+  static const Duration normal = Duration(milliseconds: 250);
+  static const Duration slow = Duration(milliseconds: 380);
+  static const Curve curve = Curves.easeOutCubic;
+}
+
+/// 等宽数字排版辅助（用于时长、进度条、下载速度，避免数字跳动）。
+class AppTypography {
+  const AppTypography._();
+
+  static const TextStyle tabularDuration = TextStyle(
+    fontFeatures: [FontFeature.tabularFigures()],
+    fontWeight: FontWeight.w600,
+    fontSize: 11,
+    letterSpacing: 0.2,
+  );
+}
+
+/// 可插值语义设计令牌（通过 `ThemeExtension` 注册，支持明暗切换平滑过渡）。
+@immutable
+class AppColorTokens extends ThemeExtension<AppColorTokens> {
+  const AppColorTokens({
+    required this.glassSurface,
+    required this.glassBorder,
+    required this.success,
+    required this.successContainer,
+    required this.warning,
+    required this.warningContainer,
+    required this.shimmerBase,
+    required this.shimmerHighlight,
+    required this.onImage,
+    required this.imageScrim,
+  });
+
+  final Color glassSurface;
+  final Color glassBorder;
+  final Color success;
+  final Color successContainer;
+  final Color warning;
+  final Color warningContainer;
+  final Color shimmerBase;
+  final Color shimmerHighlight;
+  final Color onImage;
+  final Color imageScrim;
+
+  factory AppColorTokens.light() => const AppColorTokens(
+        glassSurface: Color(0xCC14141A),
+        glassBorder: Color(0x24FFFFFF),
+        success: Color(0xFF1B873F),
+        successContainer: Color(0xFFD7F5E0),
+        warning: Color(0xFFB25E09),
+        warningContainer: Color(0xFFFFECCC),
+        shimmerBase: Color(0xFFEBE4E9),
+        shimmerHighlight: Color(0xFFFAF7F9),
+        onImage: Colors.white,
+        imageScrim: Colors.black,
+      );
+
+  factory AppColorTokens.dark() => const AppColorTokens(
+        glassSurface: Color(0xB814141A),
+        glassBorder: Color(0x24FFFFFF),
+        success: Color(0xFF4ADE80),
+        successContainer: Color(0xFF143521),
+        warning: Color(0xFFFBBF24),
+        warningContainer: Color(0xFF3A2A10),
+        shimmerBase: Color(0xFF1A1A23),
+        shimmerHighlight: Color(0xFF303040),
+        onImage: Colors.white,
+        imageScrim: Colors.black,
+      );
+
+  @override
+  AppColorTokens copyWith({
+    Color? glassSurface,
+    Color? glassBorder,
+    Color? success,
+    Color? successContainer,
+    Color? warning,
+    Color? warningContainer,
+    Color? shimmerBase,
+    Color? shimmerHighlight,
+    Color? onImage,
+    Color? imageScrim,
+  }) {
+    return AppColorTokens(
+      glassSurface: glassSurface ?? this.glassSurface,
+      glassBorder: glassBorder ?? this.glassBorder,
+      success: success ?? this.success,
+      successContainer: successContainer ?? this.successContainer,
+      warning: warning ?? this.warning,
+      warningContainer: warningContainer ?? this.warningContainer,
+      shimmerBase: shimmerBase ?? this.shimmerBase,
+      shimmerHighlight: shimmerHighlight ?? this.shimmerHighlight,
+      onImage: onImage ?? this.onImage,
+      imageScrim: imageScrim ?? this.imageScrim,
+    );
+  }
+
+  @override
+  AppColorTokens lerp(ThemeExtension<AppColorTokens>? other, double t) {
+    if (other is! AppColorTokens) return this;
+    return AppColorTokens(
+      glassSurface: Color.lerp(glassSurface, other.glassSurface, t)!,
+      glassBorder: Color.lerp(glassBorder, other.glassBorder, t)!,
+      success: Color.lerp(success, other.success, t)!,
+      successContainer: Color.lerp(successContainer, other.successContainer, t)!,
+      warning: Color.lerp(warning, other.warning, t)!,
+      warningContainer: Color.lerp(warningContainer, other.warningContainer, t)!,
+      shimmerBase: Color.lerp(shimmerBase, other.shimmerBase, t)!,
+      shimmerHighlight: Color.lerp(shimmerHighlight, other.shimmerHighlight, t)!,
+      onImage: Color.lerp(onImage, other.onImage, t)!,
+      imageScrim: Color.lerp(imageScrim, other.imageScrim, t)!,
+    );
+  }
+}
+
 class AppTheme {
   const AppTheme._();
 
@@ -41,37 +186,60 @@ class AppTheme {
   /// [dynamicScheme] 来自 `DynamicColorBuilder`（莫奈取色）。为空时退回品牌种子色，
   /// 因此在 Windows / Android 12 以下仍然是一套完整可用的 M3 配色。
   static ThemeData _build(Brightness brightness, ColorScheme? dynamicScheme) {
+    final isLight = brightness == Brightness.light;
     final brand = ColorScheme.fromSeed(
       seedColor: brandSeed,
       brightness: brightness,
     );
-    final base = brightness == Brightness.light
-        ? brand
-        : (dynamicScheme ?? brand);
+    final base = dynamicScheme ?? brand;
+
+    final Color surface;
+    final Color surfaceDim;
+    final Color surfaceBright;
+    final Color surfaceContainerLowest;
+    final Color surfaceContainerLow;
+    final Color surfaceContainer;
+    final Color surfaceContainerHigh;
+    final Color surfaceContainerHighest;
+
+    if (isLight) {
+      surface = Colors.white;
+      surfaceDim = const Color(0xFFE4DCE0);
+      surfaceBright = Colors.white;
+      surfaceContainerLowest = Colors.white;
+      surfaceContainerLow = const Color(0xFFFBF7F9);
+      surfaceContainer = const Color(0xFFF6F0F3);
+      surfaceContainerHigh = const Color(0xFFF0E9ED);
+      surfaceContainerHighest = const Color(0xFFE9E1E6);
+    } else if (dynamicScheme == null) {
+      surface = const Color(0xFF0F0F13);
+      surfaceDim = const Color(0xFF0A0A0D);
+      surfaceBright = const Color(0xFF282830);
+      surfaceContainerLowest = const Color(0xFF0A0A0D);
+      surfaceContainerLow = const Color(0xFF16161B);
+      surfaceContainer = const Color(0xFF1B1B21);
+      surfaceContainerHigh = const Color(0xFF232329);
+      surfaceContainerHighest = const Color(0xFF2C2C33);
+    } else {
+      surface = base.surface;
+      surfaceDim = base.surfaceDim;
+      surfaceBright = base.surfaceBright;
+      surfaceContainerLowest = base.surfaceContainerLowest;
+      surfaceContainerLow = base.surfaceContainerLow;
+      surfaceContainer = base.surfaceContainer;
+      surfaceContainerHigh = base.surfaceContainerHigh;
+      surfaceContainerHighest = base.surfaceContainerHighest;
+    }
+
     final scheme = base.copyWith(
-      // Keep the light page white and tinted surfaces pale pink.
-      surface: brightness == Brightness.light ? Colors.white : base.surface,
-      surfaceDim: brightness == Brightness.light
-          ? const Color(0xFFF2D6E1)
-          : base.surfaceDim,
-      surfaceBright: brightness == Brightness.light
-          ? Colors.white
-          : base.surfaceBright,
-      surfaceContainerLowest: brightness == Brightness.light
-          ? Colors.white
-          : base.surfaceContainerLowest,
-      surfaceContainerLow: brightness == Brightness.light
-          ? const Color(0xFFFFEAF1)
-          : base.surfaceContainerLow,
-      surfaceContainer: brightness == Brightness.light
-          ? const Color(0xFFFFE3ED)
-          : base.surfaceContainer,
-      surfaceContainerHigh: brightness == Brightness.light
-          ? const Color(0xFFFADCE7)
-          : base.surfaceContainerHigh,
-      surfaceContainerHighest: brightness == Brightness.light
-          ? const Color(0xFFF3D1DF)
-          : base.surfaceContainerHighest,
+      surface: surface,
+      surfaceDim: surfaceDim,
+      surfaceBright: surfaceBright,
+      surfaceContainerLowest: surfaceContainerLowest,
+      surfaceContainerLow: surfaceContainerLow,
+      surfaceContainer: surfaceContainer,
+      surfaceContainerHigh: surfaceContainerHigh,
+      surfaceContainerHighest: surfaceContainerHighest,
       primary: brand.primary,
       onPrimary: brand.onPrimary,
       primaryContainer: brand.primaryContainer,
@@ -86,43 +254,194 @@ class AppTheme {
       onTertiaryContainer: brand.onTertiaryContainer,
     );
 
+    final buttonShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(AppRadius.md),
+    );
+    const buttonTextStyle = TextStyle(fontWeight: FontWeight.w600);
+
     return ThemeData(
       useMaterial3: true,
-      popupMenuTheme: PopupMenuThemeData(
-        color: scheme.surfaceContainerHigh,
-        textStyle: TextStyle(color: scheme.onSurface),
-      ),
-      bottomSheetTheme: BottomSheetThemeData(
-        backgroundColor: scheme.surfaceContainerLow,
-        modalBackgroundColor: scheme.surfaceContainerLow,
-      ),
       brightness: brightness,
       colorScheme: scheme,
       scaffoldBackgroundColor: scheme.surface,
       cardColor: scheme.surfaceContainerLow,
-      cardTheme: CardThemeData(
-        color: scheme.surfaceContainerLow,
-        surfaceTintColor: Colors.transparent,
-        elevation: 0.5,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      textTheme: TextTheme(
+        titleLarge: TextStyle(
+          color: scheme.onSurface,
+          fontSize: 20,
+          fontWeight: FontWeight.w700,
+          letterSpacing: -0.3,
+        ),
+        titleMedium: TextStyle(
+          color: scheme.onSurface,
+          fontSize: 16,
+          fontWeight: FontWeight.w600,
+          letterSpacing: -0.2,
+        ),
+        titleSmall: TextStyle(
+          color: scheme.onSurface,
+          fontSize: 14,
+          fontWeight: FontWeight.w600,
+          letterSpacing: -0.1,
+        ),
+        bodyLarge: TextStyle(color: scheme.onSurface),
+        bodyMedium: TextStyle(color: scheme.onSurface),
+        bodySmall: TextStyle(color: scheme.onSurfaceVariant),
+        labelLarge: TextStyle(
+          color: scheme.onSurface,
+          fontWeight: FontWeight.w600,
+        ),
       ),
       appBarTheme: AppBarTheme(
         backgroundColor: scheme.surface,
         foregroundColor: scheme.onSurface,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
-        scrolledUnderElevation: 1,
+        scrolledUnderElevation: 0.5,
         centerTitle: false,
         titleTextStyle: TextStyle(
           color: scheme.onSurface,
-          fontSize: 17,
-          fontWeight: FontWeight.w600,
+          fontSize: 18,
+          fontWeight: FontWeight.w700,
+          letterSpacing: -0.3,
         ),
       ),
-      textTheme: TextTheme(
-        bodyLarge: TextStyle(color: scheme.onSurface),
-        bodyMedium: TextStyle(color: scheme.onSurface),
-        bodySmall: TextStyle(color: scheme.onSurfaceVariant),
+      cardTheme: CardThemeData(
+        color: scheme.surfaceContainerLow,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppRadius.lg),
+          side: BorderSide(
+            color: scheme.outlineVariant.withValues(
+              alpha: isLight ? 0.5 : 0.35,
+            ),
+            width: 0.8,
+          ),
+        ),
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        height: 68,
+        backgroundColor: scheme.surfaceContainer,
+        indicatorColor: scheme.primaryContainer,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+        labelTextStyle: WidgetStateProperty.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return TextStyle(
+            fontSize: 12,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            color: selected ? scheme.primary : scheme.onSurfaceVariant,
+          );
+        }),
+        iconTheme: WidgetStateProperty.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return IconThemeData(
+            color: selected ? scheme.primary : scheme.onSurfaceVariant,
+            size: 24,
+          );
+        }),
+      ),
+      navigationRailTheme: NavigationRailThemeData(
+        backgroundColor: scheme.surface,
+        indicatorColor: scheme.primaryContainer,
+        selectedLabelTextStyle: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          color: scheme.primary,
+        ),
+        unselectedLabelTextStyle: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w500,
+          color: scheme.onSurfaceVariant,
+        ),
+        selectedIconTheme: IconThemeData(color: scheme.primary),
+        unselectedIconTheme: IconThemeData(color: scheme.onSurfaceVariant),
+      ),
+      tabBarTheme: TabBarThemeData(
+        labelColor: scheme.primary,
+        unselectedLabelColor: scheme.onSurfaceVariant,
+        labelStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+        unselectedLabelStyle: const TextStyle(
+          fontSize: 14,
+          fontWeight: FontWeight.w500,
+        ),
+        dividerColor: Colors.transparent,
+        indicatorSize: TabBarIndicatorSize.label,
+        indicator: UnderlineTabIndicator(
+          borderRadius: BorderRadius.circular(3),
+          borderSide: BorderSide(color: scheme.primary, width: 3),
+        ),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          shape: buttonShape,
+          textStyle: buttonTextStyle,
+        ),
+      ),
+      elevatedButtonTheme: ElevatedButtonThemeData(
+        style: ElevatedButton.styleFrom(
+          shape: buttonShape,
+          elevation: 0,
+          textStyle: buttonTextStyle,
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          shape: buttonShape,
+          textStyle: buttonTextStyle,
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          shape: buttonShape,
+          textStyle: buttonTextStyle,
+        ),
+      ),
+      chipTheme: ChipThemeData(
+        backgroundColor: scheme.surfaceContainerHigh,
+        selectedColor: scheme.primaryContainer,
+        side: BorderSide(
+          color: scheme.outlineVariant.withValues(alpha: 0.6),
+          width: 0.8,
+        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: scheme.surfaceContainerLow,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppRadius.xl),
+        ),
+      ),
+      bottomSheetTheme: BottomSheetThemeData(
+        backgroundColor: scheme.surfaceContainerLow,
+        modalBackgroundColor: scheme.surfaceContainerLow,
+        surfaceTintColor: Colors.transparent,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(
+            top: Radius.circular(AppRadius.xl),
+          ),
+        ),
+      ),
+      popupMenuTheme: PopupMenuThemeData(
+        color: scheme.surfaceContainerHigh,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        textStyle: TextStyle(color: scheme.onSurface),
+      ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppRadius.md),
+        ),
+      ),
+      listTileTheme: ListTileThemeData(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppRadius.md),
+        ),
+        iconColor: scheme.onSurfaceVariant,
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
@@ -133,29 +452,38 @@ class AppTheme {
           vertical: 12,
         ),
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(14),
           borderSide: BorderSide.none,
         ),
         enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(14),
           borderSide: BorderSide.none,
         ),
         focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(14),
           borderSide: BorderSide(color: scheme.primary, width: 1.5),
         ),
       ),
-      chipTheme: ChipThemeData(
-        backgroundColor: scheme.surfaceContainerHigh,
-        side: BorderSide(color: scheme.outlineVariant),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      tooltipTheme: TooltipThemeData(
+        decoration: BoxDecoration(
+          color: scheme.inverseSurface,
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+        ),
+        textStyle: TextStyle(color: scheme.onInverseSurface, fontSize: 12),
       ),
-      navigationBarTheme: NavigationBarThemeData(
-        backgroundColor: scheme.surfaceContainer,
-        indicatorColor: scheme.primaryContainer,
-        surfaceTintColor: Colors.transparent,
-        elevation: 1,
-        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+      switchTheme: SwitchThemeData(
+        thumbColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) return scheme.onPrimary;
+          return scheme.outline;
+        }),
+        trackColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) return scheme.primary;
+          return scheme.surfaceContainerHighest;
+        }),
+      ),
+      badgeTheme: BadgeThemeData(
+        backgroundColor: scheme.primary,
+        textColor: scheme.onPrimary,
       ),
       dividerTheme: DividerThemeData(
         color: scheme.outlineVariant,
@@ -163,6 +491,9 @@ class AppTheme {
         space: 1,
       ),
       progressIndicatorTheme: ProgressIndicatorThemeData(color: scheme.primary),
+      extensions: <ThemeExtension<dynamic>>[
+        isLight ? AppColorTokens.light() : AppColorTokens.dark(),
+      ],
     );
   }
 }
@@ -175,6 +506,13 @@ extension AppPalette on BuildContext {
   ColorScheme get scheme => Theme.of(this).colorScheme;
 
   Brightness get _brightness => Theme.of(this).brightness;
+
+  /// 可插值语义设计令牌。
+  AppColorTokens get tokens =>
+      Theme.of(this).extension<AppColorTokens>() ??
+      (_brightness == Brightness.dark
+          ? AppColorTokens.dark()
+          : AppColorTokens.light());
 
   /// 页面底色。
   Color get cBg => scheme.surface;
@@ -203,11 +541,29 @@ extension AppPalette on BuildContext {
   /// 强调色（品牌色 / 可点击）。
   Color get cAccent => scheme.primary;
 
+  /// 柔和强调色底（图标圆形底、标签淡底）。
+  Color get cAccentSoft => scheme.primary.withValues(alpha: 0.12);
+
   /// 强调色容器（选中态底、徽标底）。
   Color get cAccentContainer => scheme.primaryContainer;
 
   /// 强调色容器上的文字。
   Color get cOnAccentContainer => scheme.onPrimaryContainer;
+
+  /// 卡片细描边。
+  Color get cCardBorder => scheme.outlineVariant.withValues(
+    alpha: _brightness == Brightness.dark ? 0.35 : 0.5,
+  );
+
+  /// 卡片阴影色（深色模式下透明）。
+  Color get cShadow => _brightness == Brightness.dark
+      ? Colors.transparent
+      : Colors.black.withValues(alpha: 0.06);
+
+  /// 卡片柔和阴影列表。
+  List<BoxShadow> get cCardShadow => _brightness == Brightness.dark
+      ? const []
+      : [BoxShadow(color: cShadow, blurRadius: 10, offset: const Offset(0, 2))];
 
   /// 错误色。
   Color get cError => scheme.error;

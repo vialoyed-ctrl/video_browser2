@@ -29,6 +29,7 @@ class HanimeMp4RangeProxy {
   static const int prefetchConcurrency = 6;
   static const int _maxConcurrentDownloads = 6;
   static const int _maxConcurrentPrefetches = 4;
+  static final RegExp _byteRangeRe = RegExp(r'^bytes=(\d*)-(\d*)$');
   int _maxCacheBytesPerVideo = 250 * 1024 * 1024;
   int _maxCacheBytesTotal = 500 * 1024 * 1024;
 
@@ -211,7 +212,7 @@ class HanimeMp4RangeProxy {
 
   static ByteRangeRequest? parseByteRange(String? value, {int? totalLength}) {
     if (value == null) return null;
-    final match = RegExp(r'^bytes=(\d*)-(\d*)$').firstMatch(value.trim());
+    final match = _byteRangeRe.firstMatch(value.trim());
     if (match == null) return null;
     final first = match.group(1)!;
     final last = match.group(2)!;
@@ -639,7 +640,9 @@ class HanimeMp4RangeProxy {
     final end = knownLength == null
         ? start + chunkSize - 1
         : math.min(start + chunkSize - 1, knownLength - 1);
-    final tempFile = File('${_chunkPath(state, index)}.tmp');
+    final tempFile = File(
+      '${_chunkPath(state, index)}.${identityHashCode(transfer)}.tmp',
+    );
     try {
       final response = await _dio.get<ResponseBody>(
         state.url,
@@ -676,14 +679,12 @@ class HanimeMp4RangeProxy {
       }
       state.supportsRanges = true;
       state.totalLength = contentRange.totalLength;
-      transfer.ready.complete(true);
-
       await tempFile.parent.create(recursive: true);
       final stream = response.data?.stream;
       if (stream == null) {
-        if (await tempFile.exists()) await tempFile.delete();
         return false;
       }
+      transfer.ready.complete(true);
       final sink = tempFile.openWrite();
       try {
         await for (final data in stream) {
@@ -740,7 +741,6 @@ class HanimeMp4RangeProxy {
         _ensureChunk(state, index, prefetch: true)
             .then((success) {
               if (!success) state.prefetchQueued.remove(index);
-              if (success) unawaited(_pruneCache(state));
             })
             .catchError((Object error) {
               state.prefetchQueued.remove(index);

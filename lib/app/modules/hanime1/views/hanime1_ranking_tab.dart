@@ -9,12 +9,13 @@ library;
 import '../../../widgets/retained_page_sliver.dart';
 
 import 'package:flutter/material.dart';
-
-import '../../../widgets/pull_to_next_page.dart';
+import 'package:flutter/rendering.dart';
 
 import 'package:get/get.dart';
 
 import '../../../core/app_theme.dart';
+import '../../../core/responsive_utils.dart';
+import '../../../shared/widgets/shimmer_skeleton.dart';
 import '../hanime1_controller.dart';
 import '../widgets/hanime1_card.dart';
 import '../widgets/hanime1_pagination.dart';
@@ -91,16 +92,13 @@ class _Hanime1RankingTabState extends State<Hanime1RankingTab> {
         // 视频内容网格列表
         Expanded(
           child: Obx(() {
-            if (ctrl.isLoadingRanking.value && ctrl.rankingVideos.isEmpty) {
-              return Center(
-                child: CircularProgressIndicator(
-                  strokeWidth: 2.5,
-                  color: context.cAccent,
-                ),
-              );
-            }
-
             if (ctrl.rankingVideos.isEmpty) {
+              if (ctrl.isLoadingRanking.value) {
+                return ShimmerVideoGrid(
+                  crossAxisCount:
+                      ResponsiveLayout.isWideScreen(context) ? 4 : 2,
+                );
+              }
               return Center(
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
@@ -116,6 +114,7 @@ class _Hanime1RankingTabState extends State<Hanime1RankingTab> {
                     FilledButton.tonal(
                       onPressed: () => ctrl.loadRanking(
                         ctrl.rankingTabs[ctrl.currentRankTabIndex.value],
+                        forceRefresh: true,
                       ),
                       child: const Text('重试刷新'),
                     ),
@@ -128,22 +127,17 @@ class _Hanime1RankingTabState extends State<Hanime1RankingTab> {
               color: context.cAccent,
               onRefresh: () => ctrl.loadRanking(
                 ctrl.rankingTabs[ctrl.currentRankTabIndex.value],
+                forceRefresh: true,
               ),
-              // 与官网一致：`.horizontal-row` 是 2 列 CSS grid（行高内容自适应），
-              // 所以用 Hanime1VideoGridSliver 而不是 GridView + 固定 childAspectRatio。
-              child: PullToNextPage(
-                hasNext: ctrl.hasMoreRanking.value,
-                isLoading: ctrl.isLoadingRanking.value,
-                onNext: ctrl.loadMoreRanking,
-                child: CustomScrollView(
-                  physics: const AlwaysScrollableScrollPhysics(
-                    parent: BouncingScrollPhysics(),
-                  ),
-                  slivers: [
-                    const SliverToBoxAdapter(child: SizedBox(height: 12)),
-                    retainedResults,
-                  ],
+              child: CustomScrollView(
+                scrollCacheExtent: const ScrollCacheExtent.pixels(300),
+                physics: const AlwaysScrollableScrollPhysics(
+                  parent: BouncingScrollPhysics(),
                 ),
+                slivers: [
+                  const SliverToBoxAdapter(child: SizedBox(height: 12)),
+                  retainedResults,
+                ],
               ),
             );
           }),

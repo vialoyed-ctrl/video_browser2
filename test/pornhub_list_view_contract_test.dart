@@ -10,6 +10,7 @@ import 'package:video_browser/app/modules/pornhub/pornhub_controller.dart';
 import 'package:video_browser/app/modules/pornhub/views/pornhub_video_list_tab.dart';
 import 'package:video_browser/app/services/preload_service.dart';
 import 'package:video_browser/app/services/user_service.dart';
+import 'package:video_browser/app/shared/widgets/shimmer_skeleton.dart';
 import 'package:video_browser/app/widgets/bili_video_card.dart';
 import 'package:video_browser/app/widgets/retained_page_sliver.dart';
 
@@ -27,7 +28,12 @@ class FixtureSource extends PornHubSource {
   final requests = <Completer<VideoPage>>[];
   final arguments = <(String, int)>[];
   @override
-  Future<VideoPage> fetchPathPage(String path, int page) {
+  Future<VideoPage> fetchPathPage(
+    String path,
+    int page, {
+    bool forceRefresh = false,
+    void Function(VideoPage fresh)? onRevalidated,
+  }) {
     arguments.add((path, page));
     final request = Completer<VideoPage>();
     requests.add(request);
@@ -101,7 +107,7 @@ void main() {
       final state = await mount(tester, empty: true);
       state.error.value = 'offline';
       await tester.pump();
-      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.byType(ShimmerVideoGrid), findsOneWidget);
       expect(find.text('offline'), findsNothing);
       state.isLoading.value = false;
       await tester.pumpAndSettle();
@@ -109,7 +115,7 @@ void main() {
       await tester.tap(find.text('重试'));
       await tester.pump();
       expect(source.arguments.single, ('/fixture', 1));
-      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.byType(ShimmerVideoGrid), findsOneWidget);
       source.requests.single.complete(
         const VideoPage(items: [], page: 1, hasMore: false),
       );

@@ -35,6 +35,26 @@ class AppUpdateService extends GetxService {
   );
   static const _lastCheckKey = 'app_update_last_successful_check';
   static const _checkInterval = Duration(hours: 24);
+  static final RegExp _unsafeVersionCharsRe = RegExp(r'[^0-9A-Za-z._-]');
+  static final RegExp _tagVersionRe = RegExp(
+    r'^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$',
+    caseSensitive: false,
+  );
+  static final Map<String, List<RegExp>> _archPatterns = <String, List<RegExp>>{
+    'arm64': <RegExp>[
+      RegExp(r'(^|[^a-z0-9])arm64(?:-v8a)?([^a-z0-9]|$)'),
+      RegExp(r'(^|[^a-z0-9])aarch64([^a-z0-9]|$)'),
+      RegExp(r'(^|[^a-z0-9])64bit([^a-z0-9]|$)'),
+    ],
+    'arm32': <RegExp>[
+      RegExp(r'(^|[^a-z0-9])armeabi-v7a([^a-z0-9]|$)'),
+      RegExp(r'(^|[^a-z0-9])arm32([^a-z0-9]|$)'),
+      RegExp(r'(^|[^a-z0-9])armv7([^a-z0-9]|$)'),
+      RegExp(r'(^|[^a-z0-9])32bit([^a-z0-9]|$)'),
+    ],
+    'x86_64': <RegExp>[RegExp(r'(^|[^a-z0-9])x86_64([^a-z0-9]|$)')],
+    'x86': <RegExp>[RegExp(r'(^|[^a-z0-9])x86([^a-z0-9_]|$)')],
+  };
 
   final Dio _dio = Dio(
     BaseOptions(
@@ -105,7 +125,9 @@ class AppUpdateService extends GetxService {
         );
       }
 
-      final isNewer = _compareVersions(releaseVersion, package.version) > 0;
+      final currentNormalized =
+          _versionFromTag(package.version) ?? '0.0.0';
+      final isNewer = _compareVersions(releaseVersion, currentNormalized) > 0;
       AppUpdateInfo? foundUpdate;
       if (isNewer) {
         final abis =
@@ -222,7 +244,7 @@ class AppUpdateService extends GetxService {
       );
       await updateDirectory.create(recursive: true);
       final safeVersion = update.version.replaceAll(
-        RegExp(r'[^0-9A-Za-z._-]'),
+        _unsafeVersionCharsRe,
         '_',
       );
       final targetPath = p.join(
@@ -259,6 +281,15 @@ class AppUpdateService extends GetxService {
       final targetFile = File(targetPath);
       if (await targetFile.exists()) await targetFile.delete();
       final installedFile = await partialFile.rename(targetPath);
+      await for (final entry in updateDirectory.list()) {
+        if (entry is! File) continue;
+        if (entry.path == installedFile.path) continue;
+        final name = p.basename(entry.path);
+        if (name.startsWith('update-') &&
+            (name.endsWith('.apk') || name.endsWith('.part'))) {
+          await entry.delete().catchError((_) => entry);
+        }
+      }
       downloadedPath.value = installedFile.path;
       downloadedVersion.value = update.version;
       status.value = '下载完成，正在打开系统安装程序…';
@@ -268,11 +299,14 @@ class AppUpdateService extends GetxService {
     }
   }
 
+  @override
+  void onClose() {
+    _dio.close(force: true);
+    super.onClose();
+  }
+
   static String? _versionFromTag(String tag) {
-    final match = RegExp(
-      r'^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$',
-      caseSensitive: false,
-    ).firstMatch(tag);
+    final match = _tagVersionRe.firstMatch(tag);
     if (match == null) return null;
     return '${match[1]}.${match[2]}.${match[3]}';
   }
@@ -301,22 +335,7 @@ class AppUpdateService extends GetxService {
   static bool _assetMatchesArchitecture(String name, String architecture) {
     final normalized = name.toLowerCase();
     if (!normalized.endsWith('.apk')) return false;
-    final patterns = switch (architecture) {
-      'arm64' => <RegExp>[
-        RegExp(r'(^|[^a-z0-9])arm64(?:-v8a)?([^a-z0-9]|$)'),
-        RegExp(r'(^|[^a-z0-9])aarch64([^a-z0-9]|$)'),
-        RegExp(r'(^|[^a-z0-9])64bit([^a-z0-9]|$)'),
-      ],
-      'arm32' => <RegExp>[
-        RegExp(r'(^|[^a-z0-9])armeabi-v7a([^a-z0-9]|$)'),
-        RegExp(r'(^|[^a-z0-9])arm32([^a-z0-9]|$)'),
-        RegExp(r'(^|[^a-z0-9])armv7([^a-z0-9]|$)'),
-        RegExp(r'(^|[^a-z0-9])32bit([^a-z0-9]|$)'),
-      ],
-      'x86_64' => <RegExp>[RegExp(r'(^|[^a-z0-9])x86_64([^a-z0-9]|$)')],
-      'x86' => <RegExp>[RegExp(r'(^|[^a-z0-9])x86([^a-z0-9_]|$)')],
-      _ => const <RegExp>[],
-    };
+    final patterns = _archPatterns[architecture] ?? const <RegExp>[];
     return patterns.any((pattern) => pattern.hasMatch(normalized));
   }
 }

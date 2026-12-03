@@ -82,6 +82,10 @@ abstract class AppNavigator {
     );
   }
 
+  static final RegExp _pornHubCreatorPathRe = RegExp(
+    r'^/(?:model|pornstar|channels|users)/([^/]+)',
+  );
+
   static String? _pornHubCreatorPath(String? value) {
     final uri = Uri.tryParse(value?.trim() ?? '');
     if (uri == null ||
@@ -96,8 +100,7 @@ abstract class AppNavigator {
         !host.endsWith('.pornhub.com')) {
       return null;
     }
-    final match = RegExp(r'^/(?:model|pornstar|channels|users)/([^/]+)')
-        .firstMatch(uri.path);
+    final match = _pornHubCreatorPathRe.firstMatch(uri.path);
     if (match == null || match.group(1) == '.' || match.group(1) == '..') {
       return null;
     }
@@ -107,6 +110,9 @@ abstract class AppNavigator {
   /// 打开搜索页（可传入预填关键词或 Hanime1 分类）
   static Future<T?>? toSearch<T>({String? keyword, String? category}) {
     final source = SourceRegistry.defaultSource;
+    if (source.id == 'pornhub') {
+      return Get.to<T>(() => const PornHubSearchPage());
+    }
     if (source.id == 'site91md') {
       return Get.to<T>(
         () => Site91MdSearchView(source: source, initialKeyword: keyword ?? ''),
@@ -117,6 +123,7 @@ abstract class AppNavigator {
     // 默认命名路由中的 lazy SearchController 可能已在 91 模式下创建，
     // 切换版面后继续复用会让 Hanime1 的搜索仍发往 91。
     if (source.id == 'hanime1' ||
+        source.id == 'taiav' ||
         (keyword != null && keyword.isNotEmpty) ||
         (category != null && category.isNotEmpty)) {
       final controller = app_search.SearchController(source);

@@ -78,3 +78,5 @@ app.*.map.json
 
 # Local visual capture (not an application asset)
 /docs/frame-scrub-demo.png
+
+/.superpowers/

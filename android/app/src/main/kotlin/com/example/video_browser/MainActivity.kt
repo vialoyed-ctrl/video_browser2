@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.Settings
 import android.util.Log
+import android.webkit.CookieManager
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -21,10 +22,46 @@ import java.nio.ByteBuffer
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "com.example.video_browser/media_utils"
     private val UPDATE_CHANNEL = "com.example.video_browser/app_updates"
+    private val WEBVIEW_COOKIE_CHANNEL = "com.example.video_browser/webview_cookies"
     private val TAG = "MediaUtils"
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, WEBVIEW_COOKIE_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "openGoogleLogin" -> {
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://hanime1.me/auth/google")))
+                            result.success(null)
+                        } catch (error: android.content.ActivityNotFoundException) {
+                            result.error("BROWSER_NOT_FOUND", null, null)
+                        }
+                    }
+                    "getCookies" -> {
+                        val url = call.argument<String>("url") ?: "https://hanime1.me"
+                        try {
+                            val cookieManager = CookieManager.getInstance()
+                            result.success(cookieManager.getCookie(url) ?: "")
+                        } catch (error: Exception) {
+                            result.error("COOKIE_READ_ERROR", error.message, null)
+                        }
+                    }
+                    "clearCookies" -> {
+                        try {
+                            val cookieManager = CookieManager.getInstance()
+                            cookieManager.removeAllCookies { removed ->
+                                cookieManager.flush()
+                                result.success(removed)
+                            }
+                        } catch (error: Exception) {
+                            result.error("COOKIE_CLEAR_ERROR", error.message, null)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATE_CHANNEL)
             .setMethodCallHandler { call, result ->

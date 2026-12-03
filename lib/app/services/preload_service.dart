@@ -22,6 +22,7 @@ import 'hanime_mp4_range_proxy.dart';
 import 'hls_cache_proxy.dart';
 import 'hls_parser.dart';
 import 'media3_cache_service.dart';
+import 'smart_preload_service.dart';
 import 'video_cache_key.dart';
 
 class PreloadService {
@@ -34,6 +35,7 @@ class PreloadService {
 
   /// 换行切分正则。提为常量，避免每次重写混合清单时重新编译。
   static final RegExp _newlineRe = RegExp(r'\r?\n');
+  static final RegExp _hdneaExpRe = RegExp(r'(?:^|~)exp=(\d+)');
 
   final Dio _dio = Dio(
     BaseOptions(
@@ -101,22 +103,30 @@ class PreloadService {
     return DateTime.now().isBefore(safeUntil);
   }
 
-  bool _hasFreshSite91DiskUrl(VideoItem item) {
-    if (!_isSite91Item(item)) return true;
-    if (_cacheDir == null) return false;
+  String? _readFreshSite91DiskUrl(VideoItem item) {
+    if (_cacheDir == null) return null;
     final file = File(
       p.join(_cacheDir!.path, _safeCacheKey(item.id), 'source_url.txt'),
     );
-    if (!file.existsSync()) return false;
+    if (!file.existsSync()) return null;
     try {
       final url = file.readAsStringSync().trim();
-      if (url.isEmpty || !_isSite91UrlUnexpired(url)) return false;
-      return DateTime.now().difference(file.lastModifiedSync()) <=
-          _site91StreamCacheMaxAge;
+      if (url.isEmpty) return null;
+      if (_isSite91Item(item)) {
+        if (!_isSite91UrlUnexpired(url)) return null;
+        if (DateTime.now().difference(file.lastModifiedSync()) >
+            _site91StreamCacheMaxAge) {
+          return null;
+        }
+      }
+      return url;
     } catch (_) {
-      return false;
+      return null;
     }
   }
+
+  bool _hasFreshSite91DiskUrl(VideoItem item) =>
+      !_isSite91Item(item) || _readFreshSite91DiskUrl(item) != null;
 
   /// Whether a URL carried by a history/detail item is still safe to open.
   /// Site91 signed streams need a current cache/source timestamp; other sources
@@ -153,8 +163,7 @@ class PreloadService {
       return seconds <= nowSec + 5;
     }
     if (uri.host.endsWith('.phncdn.com')) {
-      final expiry = RegExp(r'(?:^|~)exp=(\d+)')
-          .firstMatch(uri.queryParameters['hdnea'] ?? '');
+      final expiry = _hdneaExpRe.firstMatch(uri.queryParameters['hdnea'] ?? '');
       final seconds = int.tryParse(expiry?.group(1) ?? '');
       if (seconds != null && seconds > 1000000000) {
         return seconds <= nowSec + 5;
@@ -182,9 +191,12 @@ class PreloadService {
   /// against the bandwidth used by the current stream.
   void Function(VideoItem item, String streamUrl)? onSite91StreamResolved;
 
+  bool get isPlaybackActive => _playbackActive;
+
   /// Give foreground playback the bandwidth previously used by list previews.
   void setPlaybackActive(bool active) {
     _playbackActive = active;
+    SmartPreloadService.instance.setPaused(active, 'playback');
     if (!active) {
       _site91PlaybackWarmupItemId = null;
       _pumpResolvers();
@@ -200,9 +212,6 @@ class PreloadService {
 
   /// 用户可配置：每个视频预加载的切片数量（1, 2, 3, 5, 10 等；默认 1 片，约 6~10 秒，极速秒开）
   final RxInt preloadSegmentCount = 1.obs;
-
-  /// 预加载切片比例（备用）
-  final RxDouble preloadPercent = 0.05.obs;
 
   /// 响应式当前缓存占用字节数
   final RxInt currentCacheSizeBytes = 0.obs;
@@ -631,25 +640,10 @@ class PreloadService {
         return cached;
       }
     }
-    if (_cacheDir != null) {
-      final key = _safeCacheKey(item.id);
-      final urlFile = File(p.join(_cacheDir!.path, key, 'source_url.txt'));
-      if (urlFile.existsSync() && _hasFreshSite91DiskUrl(item)) {
-        try {
-          final saved = urlFile.readAsStringSync().trim();
-          if (saved.isNotEmpty) {
-            _setResolvedUrl(item.id, saved);
-            return saved;
-          }
-        } catch (e) {
-          // 读缓存 URL 失败 → 本次回退到远端重新解析（多一次网络往返）。
-          // 用户侧只感觉「这次进播放页慢」，无日志时无法归因。控制流不变。
-          AppLogger.w(
-            'Preload',
-            '读取缓存 URL 失败，回退远端解析 id=${item.id} file=${urlFile.path}: $e',
-          );
-        }
-      }
+    final diskUrl = _readFreshSite91DiskUrl(item);
+    if (diskUrl != null && diskUrl.isNotEmpty) {
+      _setResolvedUrl(item.id, diskUrl);
+      return diskUrl;
     }
     return null;
   }
@@ -727,20 +721,11 @@ class PreloadService {
     // fetchDetail 的 Stage 1 仍要执行（它同时缓存播放页详情和相关推荐 HTML），
     // 但不能把 MP4 当作 HLS 清单解析。
     final hlsTargets = targets.where((item) => !_isHanime1Item(item)).toList();
-    if (isNewPage) {
-      _queue.clear();
-      for (final item in hlsTargets) {
-        final key = _safeCacheKey(item.id);
-        if (!_preloadedIds.contains(key) && !_inFlightIds.contains(key)) {
-          _queue.add(item);
-        }
-      }
-    } else {
-      for (final item in hlsTargets) {
-        final key = _safeCacheKey(item.id);
-        if (!_preloadedIds.contains(key) && !_inFlightIds.contains(key)) {
-          _queue.add(item);
-        }
+    if (isNewPage) _queue.clear();
+    for (final item in hlsTargets) {
+      final key = _safeCacheKey(item.id);
+      if (!_preloadedIds.contains(key) && !_inFlightIds.contains(key)) {
+        _queue.add(item);
       }
     }
     final hanimeTargetCount = targets.where(_isHanime1Item).length;
@@ -754,13 +739,19 @@ class PreloadService {
     _processQueue();
   }
 
+  int _resolveEpoch = 0;
+
+  /// 切换内容源或需要立即让位给前台列表加载时，清空排队中的后台预嗅探任务。
+  void cancelBackgroundResolves() {
+    _resolveEpoch++;
+    _resolveQueue.clear();
+    _site91PlaybackWarmupItemId = null;
+  }
+
   /// Stage 1：受并发数限制的流地址预嗅探池。
   void preResolveStreamUrls(List<VideoItem> items, {bool isNewPage = true}) {
     if (!isPreloadEnabled) return;
-    // The caller has already applied the user's page-preload limit. Resolve all
-    // requested items through the bounded resolver pool so “全页全部” really
-    // covers the full page rather than silently stopping after the first eight.
-    final topItems = items;
+    final topItems = items.take(8).toList(growable: false);
     if (topItems.isEmpty) return;
     if (isNewPage) {
       _resolveQueue.clear();
@@ -838,6 +829,7 @@ class PreloadService {
     // 就等于拿 B 站的解析器去解析 A 站的地址：注定失败，却要白白付出一次
     // 整页抓取 + 主 isolate 上的 HTML 解析。
     if (!_ownedByActiveSource(item)) return;
+    final epoch = _resolveEpoch;
     try {
       final targetUrl = item.detailUrl ?? item.id;
       if (Get.isRegistered<VideoSource>()) {
@@ -846,6 +838,7 @@ class PreloadService {
         // 请求时写入，带登录态预取会给用户刷出从没点开过的观看记录。
         // 用户主动点开的那次记录由 PlayerController 走 markWatched 完成。
         final detail = await source.fetchDetailAnonymously(targetUrl);
+        if (epoch != _resolveEpoch || !_ownedByActiveSource(item)) return;
         if (detail != null && detail.video.hlsUrl.isNotEmpty) {
           _setResolvedUrl(item.id, detail.video.hlsUrl);
           _setResolvedUrl(targetUrl, detail.video.hlsUrl);

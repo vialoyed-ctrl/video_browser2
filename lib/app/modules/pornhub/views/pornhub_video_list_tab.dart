@@ -7,8 +7,11 @@ library;
 import '../../../widgets/retained_page_sliver.dart';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:get/get.dart';
 
+import '../../../core/responsive_utils.dart';
+import '../../../shared/widgets/shimmer_skeleton.dart';
 import '../pornhub_controller.dart';
 import '../widgets/pornhub_actions.dart';
 import '../widgets/pornhub_video_grid.dart';
@@ -80,9 +83,10 @@ class _PornHubVideoListTabState extends State<PornHubVideoListTab> {
       path: path,
     );
     return RefreshIndicator(
-      onRefresh: () => _ctrl.loadList(path),
+      onRefresh: () => _ctrl.loadList(path, forceRefresh: true),
       child: CustomScrollView(
         controller: _scroll,
+        scrollCacheExtent: const ScrollCacheExtent.pixels(300),
         physics: const AlwaysScrollableScrollPhysics(
           parent: BouncingScrollPhysics(),
         ),
@@ -92,9 +96,11 @@ class _PornHubVideoListTabState extends State<PornHubVideoListTab> {
           Obx(() {
             if (state.items.isEmpty) {
               if (state.isLoading.value) {
-                return const SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: Center(child: CircularProgressIndicator()),
+                return SliverToBoxAdapter(
+                  child: ShimmerVideoGrid(
+                    crossAxisCount:
+                        ResponsiveLayout.isWideScreen(context) ? 4 : 2,
+                  ),
                 );
               }
               final error = state.error.value;

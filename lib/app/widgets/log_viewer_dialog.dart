@@ -45,7 +45,9 @@ class _LogViewerDialogState extends State<LogViewerDialog> {
       height: MediaQuery.of(context).size.height * 0.82,
       decoration: BoxDecoration(
         color: context.cSurface,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
+        borderRadius: const BorderRadius.vertical(
+          top: Radius.circular(AppRadius.xl),
+        ),
       ),
       child: Column(
         children: [

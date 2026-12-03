@@ -92,33 +92,39 @@ class BackgroundDecodeTransformer extends Transformer {
         break;
       }
     }
-    final isJson = contentType.contains('json');
+    final isJson =
+        options.responseType != ResponseType.plain &&
+        contentType.contains('json');
 
-    // 大响应丢后台 —— 这一步是本次修复的全部意义所在。
-    // 不能声明成 final：下面 try 与 catch 两条路径都要赋值。
-    String text;
+    // 大响应丢后台 —— 这一步是本次修复的全部意义所在（含大 JSON 反序列化）。
     if (bytes.length >= backgroundThreshold) {
       try {
-        // 后台 isolate 必须有**硬上限**：实测在真机上出现过 isolate 迟迟不返回，
-        // 导致该 HTTP 请求永久 pending（dio 的 receiveTimeout 只管 socket 读，
-        // 管不到解码这一步）—— 表现就是播放页一直停在「正在解析播放地址…」。
-        // 超时即退回主 isolate 解码：最差只是慢几十毫秒，绝不会把请求挂死。
-        text = await Isolate.run(() => utf8.decode(bytes)).timeout(
+        // 使用 TransferableTypedData 零拷贝移交字节缓冲区，避免多 MB HTML 在 isolate 间复制。
+        final transferable = TransferableTypedData.fromList(<Uint8List>[bytes]);
+        return await Isolate.run<dynamic>(
+          () => _decodeTransferable(transferable, isJson: isJson),
+        ).timeout(
           const Duration(seconds: 8),
-          onTimeout: () => utf8.decode(bytes),
+          onTimeout: () => _decodePayload(bytes, isJson: isJson),
         );
       } catch (_) {
         // isolate 起不来（内存吃紧等）不能让整个请求失败 ——
         // 退回主 isolate 解码，最差也只是慢，而不是拿不到数据。
         // 注意：真正的解码错误（FormatException）两种路径都会抛，行为不变。
-        text = utf8.decode(bytes);
+        return _decodePayload(bytes, isJson: isJson);
       }
-    } else {
-      text = utf8.decode(bytes);
     }
+    return _decodePayload(bytes, isJson: isJson);
+  }
 
+  static dynamic _decodeTransferable(
+    TransferableTypedData data, {
+    required bool isJson,
+  }) => _decodePayload(data.materialize().asUint8List(), isJson: isJson);
+
+  static dynamic _decodePayload(Uint8List bytes, {required bool isJson}) {
+    final text = utf8.decode(bytes);
     if (!isJson) return text;
-
     final trimmed = text.trim();
     if (trimmed.isEmpty) return null;
     return jsonDecode(trimmed);

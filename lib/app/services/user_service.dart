@@ -2,6 +2,7 @@
 /// 包含：自建收藏夹管理、观看记录、稍后再看、关注UP主等。
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -341,26 +342,56 @@ class UserService extends GetxService {
     }
   }
 
-  Future<void> _save() async {
+  Timer? _saveTimer;
+  Future<void> _writeChain = Future<void>.value();
+  bool _dirty = false;
+
+  void _save() {
+    _dirty = true;
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(milliseconds: 500), () {
+      _saveTimer = null;
+      unawaited(_flushSave());
+    });
+  }
+
+  Future<void> _flushSave() {
+    if (!_dirty) return _writeChain;
+    _dirty = false;
     final file = _storageFile;
-    if (file == null) return;
+    if (file == null) return _writeChain;
 
-    try {
-      final favMap = <String, dynamic>{};
-      favorites.forEach((k, v) {
-        favMap[k] = v.map((item) => item.toJson()).toList();
-      });
+    final favMap = <String, dynamic>{};
+    favorites.forEach((k, v) {
+      favMap[k] = v.map((item) => item.toJson()).toList(growable: false);
+    });
+    final payload = jsonEncode(<String, dynamic>{
+      'favorites': favMap,
+      'history': history.map((h) => h.toJson()).toList(growable: false),
+      'watchLater': watchLater.map((w) => w.toJson()).toList(growable: false),
+      'subscriptions': subscriptions.toList(growable: false),
+    });
 
-      final json = {
-        'favorites': favMap,
-        'history': history.map((h) => h.toJson()).toList(),
-        'watchLater': watchLater.map((w) => w.toJson()).toList(),
-        'subscriptions': subscriptions.toList(),
-      };
+    _writeChain = _writeChain.then((_) async {
+      try {
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsString(payload, flush: true);
+        if (await file.exists()) {
+          await file.delete();
+        }
+        await tmp.rename(file.path);
+      } catch (e, stack) {
+        AppLogger.e('UserService', '保存用户配置数据异常: $e', e, stack);
+      }
+    });
+    return _writeChain;
+  }
 
-      await file.writeAsString(jsonEncode(json), flush: true);
-    } catch (e, stack) {
-      AppLogger.e('UserService', '保存用户配置数据异常: $e', e, stack);
-    }
+  @override
+  void onClose() {
+    _saveTimer?.cancel();
+    _saveTimer = null;
+    unawaited(_flushSave());
+    super.onClose();
   }
 }

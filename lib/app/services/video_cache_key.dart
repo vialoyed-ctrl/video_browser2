@@ -21,5 +21,6 @@ String videoCacheKey(String id) {
   return '${prefix}_${hash.toRadixString(16).padLeft(8, '0')}';
 }
 
-String _safePart(String value) =>
-    value.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+final RegExp _safePartRe = RegExp(r'[^a-zA-Z0-9_-]');
+
+String _safePart(String value) => value.replaceAll(_safePartRe, '_');

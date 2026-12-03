@@ -12,6 +12,7 @@ import '../routes/app_navigator.dart';
 import '../services/player_service.dart';
 import '../services/preload_service.dart';
 import '../services/user_service.dart';
+import '../shared/widgets/glass_pill_badge.dart';
 import 'app_toast.dart';
 
 /// 点击 UP 主名称：直接进入搜索页检索该作者的作品。
@@ -41,6 +42,24 @@ void _searchAuthor(
 ///
 /// 三个源各自的图床都校验 Referer，用错会被 403，封面就变成占位色块。
 /// 判断依据是 `detailUrl` 的 host（各源注册在 `_ownedUrlMarkers` 里的域名）。
+const String _thumbUserAgent =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+const Map<String, String> _hanime1ThumbHeaders = <String, String>{
+  'User-Agent': _thumbUserAgent,
+  'Referer': 'https://hanime1.me/',
+};
+
+const Map<String, String> _pornhubThumbHeaders = <String, String>{
+  'User-Agent': _thumbUserAgent,
+  'Referer': 'https://cn.pornhub.com/',
+};
+
+const Map<String, String> _site91ThumbHeaders = <String, String>{
+  'User-Agent': _thumbUserAgent,
+  'Referer': 'https://91porny.com/',
+};
+
 String _thumbRefererFor(VideoItem video) {
   final host = Uri.tryParse(video.detailUrl ?? '')?.host ?? '';
   if (host.contains('hanime1.me')) return 'https://hanime1.me/';
@@ -52,6 +71,23 @@ String _thumbRefererFor(VideoItem video) {
     if (uri != null && uri.hasAuthority) return '${uri.origin}/';
   }
   return 'https://91porny.com/';
+}
+
+Map<String, String> _thumbHeadersFor(VideoItem video) {
+  final referer = _thumbRefererFor(video);
+  switch (referer) {
+    case 'https://hanime1.me/':
+      return _hanime1ThumbHeaders;
+    case 'https://cn.pornhub.com/':
+      return _pornhubThumbHeaders;
+    case 'https://91porny.com/':
+      return _site91ThumbHeaders;
+    default:
+      return <String, String>{
+        'User-Agent': _thumbUserAgent,
+        'Referer': referer,
+      };
+  }
 }
 
 class BiliVideoCardV extends StatelessWidget {
@@ -71,211 +107,222 @@ class BiliVideoCardV extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final cardBg = theme.colorScheme.surface;
 
-    return Card(
-      elevation: 0.5,
-      color: cardBg,
-      margin: EdgeInsets.zero,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+    return Container(
+      decoration: BoxDecoration(
+        color: context.cSurface,
+        borderRadius: BorderRadius.circular(AppRadius.lg),
+        border: Border.all(color: context.cCardBorder, width: 0.8),
+        boxShadow: context.cCardShadow,
+      ),
       clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        onTapDown: (_) {
-          PreloadService.instance.touchDown(video);
-          PlayerService.instance.preOpen(video);
-        },
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // 封面区 (16:10 比例)
-            AspectRatio(
-              aspectRatio: 16 / 10,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  _buildCover(),
-                  // 底部渐变暗色阴影蒙层
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    height: 32,
-                    child: Container(
-                      decoration: const BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: [Colors.transparent, Color(0xBB000000)],
-                        ),
-                      ),
-                    ),
-                  ),
-                  // 封面左上角：HD 标识
-                  if (video.tags.any(
-                        (t) =>
-                            t.toLowerCase() == 'hd' ||
-                            t.toLowerCase().contains('hd'),
-                      ) ||
-                      video.title.toLowerCase().contains('hd') ||
-                      video.title.contains('1080'))
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          onTapDown: (_) {
+            PreloadService.instance.touchDown(video);
+            PlayerService.instance.preOpen(video);
+          },
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // 封面区 (16:10 比例)
+              AspectRatio(
+                aspectRatio: 16 / 10,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    _buildCover(),
+                    // 底部渐变暗色阴影蒙层
                     Positioned(
-                      left: 6,
-                      top: 6,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 4,
-                          vertical: 1,
-                        ),
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      height: 54,
+                      child: DecoratedBox(
                         decoration: BoxDecoration(
-                          color: AppTheme.playerAccent,
-                          borderRadius: BorderRadius.circular(3),
-                        ),
-                        child: const Text(
-                          'HD',
-                          style: TextStyle(
-                            fontSize: 9,
-                            color: Colors.black,
-                            fontWeight: FontWeight.w900,
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              Colors.transparent,
+                              context.cImageScrim.withValues(alpha: 0.78),
+                            ],
                           ),
                         ),
                       ),
                     ),
-                  // 封面左下角：播放量与好评率
-                  Positioned(
-                    left: 6,
-                    bottom: 4,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(
-                          Icons.play_circle_outline,
-                          size: 13,
-                          color: Colors.white,
-                        ),
-                        const SizedBox(width: 3),
-                        Text(
-                          video.viewsStr ??
-                              (video.views > 0
-                                  ? Formatters.count(video.views)
-                                  : '1.2万'),
-                          style: const TextStyle(
-                            fontSize: 11,
-                            color: Colors.white,
-                            fontWeight: FontWeight.w500,
+                    // 封面左上角：HD 标识
+                    if (video.tags.any((t) => t.toLowerCase().contains('hd')) ||
+                        video.title.toLowerCase().contains('hd') ||
+                        video.title.contains('1080'))
+                      Positioned(
+                        left: 7,
+                        top: 7,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
                           ),
-                        ),
-                        if (video.description != null &&
-                            video.description!.contains('好评')) ...[
-                          const SizedBox(width: 5),
-                          Text(
-                            '• ${video.description!.replaceAll('好评: ', '👍 ')}',
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: [
+                                theme.colorScheme.primary,
+                                theme.colorScheme.tertiary,
+                              ],
+                            ),
+                            borderRadius: BorderRadius.circular(AppRadius.xs),
+                            boxShadow: [
+                              BoxShadow(
+                                color: theme.colorScheme.primary.withValues(
+                                  alpha: 0.35,
+                                ),
+                                blurRadius: 6,
+                              ),
+                            ],
+                          ),
+                          child: Text(
+                            'HD',
                             style: TextStyle(
-                              fontSize: 10,
-                              color: AppTheme.playerAccent,
-                              fontWeight: FontWeight.bold,
+                              fontSize: 9,
+                              color: theme.colorScheme.onPrimary,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.4,
                             ),
                           ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  // 封面右下角：视频时长角标
-                  if (video.author != '91麻豆' ||
-                      video.durationStr != null ||
-                      video.duration != null)
+                        ),
+                      ),
+                    // 封面左下角：播放量与好评率
                     Positioned(
-                      right: 6,
-                      bottom: 4,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 4,
-                          vertical: 1,
-                        ),
-                        decoration: BoxDecoration(
-                          color: context.cImageScrim.withValues(alpha: 0.6),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Text(
-                          video.durationStr ??
+                      left: 7,
+                      bottom: 6,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.play_arrow_rounded,
+                            size: 14,
+                            color: context.cOnImage.withValues(alpha: 0.92),
+                          ),
+                          const SizedBox(width: 2),
+                          Text(
+                            video.viewsStr ??
+                                (video.views > 0
+                                    ? Formatters.count(video.views)
+                                    : '1.2万'),
+                            style: AppTypography.tabularDuration.copyWith(
+                              color: context.cOnImage,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          if (video.description != null &&
+                              video.description!.contains('好评')) ...[
+                            const SizedBox(width: 5),
+                            Text(
+                              '• ${video.description!.replaceAll('好评: ', '👍 ')}',
+                              style: const TextStyle(
+                                fontSize: 10,
+                                color: AppTheme.playerAccent,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    // 封面右下角：磨砂玻璃时长角标
+                    if (video.author != '91麻豆' ||
+                        video.durationStr != null ||
+                        video.duration != null)
+                      Positioned(
+                        right: 7,
+                        bottom: 6,
+                        child: GlassPillBadge(
+                          blur: false,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          label: video.durationStr ??
                               (video.duration != null
                                   ? Formatters.duration(video.duration)
                                   : '10:00'),
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: Colors.white,
-                            fontWeight: FontWeight.w500,
-                          ),
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
-            ),
-            // 内容区
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    // 2行标题：高度自适应
-                    Text(
-                      video.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 13,
-                        height: 1.3,
-                        fontWeight: FontWeight.w500,
-                        color: theme.colorScheme.onSurface,
+              // 内容区
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 7, 10, 6),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      // 2行标题：高度自适应
+                      Text(
+                        video.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          height: 1.28,
+                          letterSpacing: -0.1,
+                          fontWeight: FontWeight.w600,
+                          color: theme.colorScheme.onSurface,
+                        ),
                       ),
-                    ),
                     // 底栏：UP主 / 作者 ID + 发布时间 + 快捷下载（紧贴底部，无多余空行）
                     LayoutBuilder(
-                      builder: (context, constraints) => Row(
-                        children: [
-                          Expanded(
-                            child: InkWell(
-                              borderRadius: BorderRadius.circular(4),
-                              onTap: () => _searchAuthor(
-                                video.author,
-                                video: video,
-                                onAuthorTap: onAuthorTap,
-                              ),
-                              onLongPress: () => _showAuthorSheet(
-                                context,
-                                video.author,
-                                video: video,
-                                onAuthorTap: onAuthorTap,
-                              ),
-                              child: LayoutBuilder(
-                                builder: (context, constraints) => Row(
+                      builder: (context, constraints) {
+                        final downloadIconSize = (constraints.maxWidth - 8)
+                            .clamp(0.0, 22.0);
+                        final authorWidth =
+                            constraints.maxWidth -
+                            (onDownload != null ? downloadIconSize + 8 : 0);
+                        return Row(
+                          children: [
+                            Expanded(
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(4),
+                                onTap: () => _searchAuthor(
+                                  video.author,
+                                  video: video,
+                                  onAuthorTap: onAuthorTap,
+                                ),
+                                onLongPress: () => _showAuthorSheet(
+                                  context,
+                                  video.author,
+                                  video: video,
+                                  onAuthorTap: onAuthorTap,
+                                ),
+                                child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    if (constraints.maxWidth >= 45) ...[
+                                    if (authorWidth >= 45) ...[
                                       Container(
                                         padding: const EdgeInsets.symmetric(
-                                          horizontal: 3,
+                                          horizontal: 4,
                                           vertical: 0.5,
                                         ),
                                         decoration: BoxDecoration(
-                                          border: Border.all(
-                                            color: theme.colorScheme.primary
-                                                .withValues(alpha: 0.7),
-                                            width: 0.8,
-                                          ),
+                                          color: theme
+                                              .colorScheme
+                                              .primaryContainer,
                                           borderRadius: BorderRadius.circular(
-                                            3,
+                                            4,
                                           ),
                                         ),
                                         child: Text(
                                           'UP',
                                           style: TextStyle(
                                             fontSize: 9,
-                                            fontWeight: FontWeight.bold,
-                                            color: theme.colorScheme.primary,
+                                            fontWeight: FontWeight.w700,
+                                            color: theme
+                                                .colorScheme
+                                                .onPrimaryContainer,
                                           ),
                                         ),
                                       ),
@@ -301,28 +348,25 @@ class BiliVideoCardV extends StatelessWidget {
                                 ),
                               ),
                             ),
-                          ),
-                          if (onDownload != null)
-                            InkWell(
-                              onTap: onDownload,
-                              borderRadius: BorderRadius.circular(16),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 4,
-                                  vertical: 2,
-                                ),
-                                child: Icon(
-                                  Icons.download_for_offline_outlined,
-                                  size: (constraints.maxWidth - 8).clamp(
-                                    0.0,
-                                    22.0,
+                            if (onDownload != null)
+                              InkWell(
+                                onTap: onDownload,
+                                borderRadius: BorderRadius.circular(16),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 2,
                                   ),
-                                  color: theme.colorScheme.onSurfaceVariant,
+                                  child: Icon(
+                                    Icons.download_for_offline_outlined,
+                                    size: downloadIconSize,
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
                                 ),
                               ),
-                            ),
-                        ],
-                      ),
+                          ],
+                        );
+                      },
                     ),
                   ],
                 ),
@@ -330,6 +374,7 @@ class BiliVideoCardV extends StatelessWidget {
             ),
           ],
         ),
+      ),
       ),
     );
   }
@@ -340,11 +385,11 @@ class BiliVideoCardV extends StatelessWidget {
       return CachedNetworkImage(
         imageUrl: url,
         memCacheWidth: 400,
-        httpHeaders: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          'Referer': _thumbRefererFor(video),
-        },
+        maxWidthDiskCache: 600,
+        httpHeaders: _thumbHeadersFor(video),
         fit: BoxFit.cover,
+        fadeInDuration: Duration.zero,
+        fadeOutDuration: Duration.zero,
         placeholder: (_, _) => _placeholder(),
         errorWidget: (_, _, _) => _placeholder(),
       );
@@ -355,7 +400,7 @@ class BiliVideoCardV extends StatelessWidget {
   Widget _placeholder() {
     final hue = (video.title.hashCode.abs() % 360).toDouble();
     final base = HSLColor.fromAHSL(1, hue, 0.35, 0.45).toColor();
-    return Container(
+    return ColoredBox(
       color: base,
       child: const Center(
         child: Icon(Icons.movie_outlined, size: 32, color: Colors.white70),
@@ -382,7 +427,9 @@ class BiliVideoCardV extends StatelessWidget {
       context: context,
       constraints: const BoxConstraints(maxWidth: 640),
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(AppRadius.xl),
+        ),
       ),
       builder: (ctx) => SafeArea(
         child: Padding(
@@ -392,14 +439,26 @@ class BiliVideoCardV extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  CircleAvatar(
-                    radius: 22,
-                    backgroundColor: theme.colorScheme.primaryContainer,
+                  Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [
+                          theme.colorScheme.primary,
+                          theme.colorScheme.tertiary,
+                        ],
+                      ),
+                    ),
+                    alignment: Alignment.center,
                     child: Text(
                       author[0].toUpperCase(),
                       style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        color: theme.colorScheme.primary,
+                        fontWeight: FontWeight.w700,
+                        color: theme.colorScheme.onPrimary,
                         fontSize: 18,
                       ),
                     ),
@@ -497,7 +556,7 @@ class BiliVideoCardH extends StatelessWidget {
         PreloadService.instance.touchDown(video);
         PlayerService.instance.preOpen(video);
       },
-      borderRadius: BorderRadius.circular(8),
+      borderRadius: BorderRadius.circular(10),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
         child: Row(
@@ -505,7 +564,7 @@ class BiliVideoCardH extends StatelessWidget {
           children: [
             // 左侧封面 (固定宽 124, 高 76)
             ClipRRect(
-              borderRadius: BorderRadius.circular(8),
+              borderRadius: BorderRadius.circular(10),
               child: SizedBox(
                 width: 124,
                 height: 76,
@@ -522,12 +581,12 @@ class BiliVideoCardH extends StatelessWidget {
                         bottom: 4,
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 1,
+                            horizontal: 5,
+                            vertical: 1.5,
                           ),
                           decoration: BoxDecoration(
-                            color: context.cImageScrim.withValues(alpha: 0.65),
-                            borderRadius: BorderRadius.circular(3),
+                            color: context.cImageScrim.withValues(alpha: 0.6),
+                            borderRadius: BorderRadius.circular(5),
                           ),
                           child: Text(
                             video.durationStr ?? '10:00',
@@ -554,9 +613,9 @@ class BiliVideoCardH extends StatelessWidget {
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: 13,
+                      fontSize: 13.5,
                       height: 1.3,
-                      fontWeight: FontWeight.w500,
+                      fontWeight: FontWeight.w600,
                       color: theme.colorScheme.onSurface,
                     ),
                   ),
@@ -627,15 +686,14 @@ class BiliVideoCardH extends StatelessWidget {
   Widget _buildCover(BuildContext context) {
     final url = video.thumbnailUrl;
     if (url != null && url.isNotEmpty) {
-      final referer = _thumbRefererFor(video);
       return CachedNetworkImage(
         imageUrl: url,
         memCacheWidth: 320,
-        httpHeaders: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          'Referer': referer,
-        },
+        maxWidthDiskCache: 480,
+        httpHeaders: _thumbHeadersFor(video),
         fit: BoxFit.cover,
+        fadeInDuration: Duration.zero,
+        fadeOutDuration: Duration.zero,
         placeholder: (_, _) => _placeholder(context),
         errorWidget: (_, _, _) => _placeholder(context),
       );
@@ -646,7 +704,7 @@ class BiliVideoCardH extends StatelessWidget {
   Widget _placeholder(BuildContext context) {
     final hue = (video.title.hashCode.abs() % 360).toDouble();
     final base = HSLColor.fromAHSL(1, hue, 0.35, 0.45).toColor();
-    return Container(
+    return ColoredBox(
       color: base,
       child: Center(
         // 图标压在这块由标题哈希生成的彩色底上 —— 「图片叠加」色族。

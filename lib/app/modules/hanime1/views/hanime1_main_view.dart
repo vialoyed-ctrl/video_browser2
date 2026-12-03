@@ -5,9 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
 import '../../../routes/app_navigator.dart';
+import '../../../shared/widgets/source_switcher_pill.dart';
 import '../../../widgets/app_drawer.dart';
 import '../../../widgets/adaptive_site_navigation.dart';
 import '../../../core/responsive_utils.dart';
+import '../../root/root_controller.dart';
 import '../hanime1_controller.dart';
 import 'hanime1_home_tab.dart';
 import 'hanime1_profile_tab.dart';
@@ -15,13 +17,21 @@ import 'hanime1_ranking_tab.dart';
 import 'hanime1_subscriptions_tab.dart';
 
 class Hanime1MainView extends StatelessWidget {
-  const Hanime1MainView({super.key, required this.onSwitchTo91});
+  const Hanime1MainView({
+    super.key,
+    required this.onSwitchTo91,
+    this.embedded = false,
+  });
 
   final VoidCallback onSwitchTo91;
+  final bool embedded;
 
   @override
   Widget build(BuildContext context) {
     final ctrl = Hanime1Controller.to;
+    if (embedded) {
+      return _LazyHanime1Tabs(ctrl: ctrl, onSwitchTo91: onSwitchTo91);
+    }
     final theme = Theme.of(context);
 
     final destinations = const <NavigationDestination>[
@@ -47,15 +57,11 @@ class Hanime1MainView extends StatelessWidget {
       ),
     ];
     final isWide = ResponsiveLayout.isWideScreen(context);
-    return Obx(
-      () => AdaptiveSiteNavigation(
-        destinations: destinations,
-        selectedIndex: ctrl.currentTabIndex.value,
-        onSelected: ctrl.switchTab,
-        child: Scaffold(
-          backgroundColor: theme.scaffoldBackgroundColor,
-          drawer: const AppDrawer(),
+    final scaffold = Scaffold(
+      backgroundColor: theme.scaffoldBackgroundColor,
+      drawer: const AppDrawer(),
           appBar: AppBar(
+            toolbarHeight: 56,
             leading: Builder(
               builder: (ctx) => IconButton(
                 tooltip: '打开功能与版面抽屉',
@@ -68,12 +74,17 @@ class Hanime1MainView extends StatelessWidget {
               children: <Widget>[
                 Container(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 7,
-                    vertical: 2,
+                    horizontal: 8,
+                    vertical: 3,
                   ),
                   decoration: BoxDecoration(
-                    color: theme.colorScheme.primary,
-                    borderRadius: BorderRadius.circular(4),
+                    gradient: LinearGradient(
+                      colors: [
+                        theme.colorScheme.primary,
+                        theme.colorScheme.tertiary,
+                      ],
+                    ),
+                    borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
                     'H',
@@ -98,14 +109,14 @@ class Hanime1MainView extends StatelessWidget {
             ),
             actions: <Widget>[
               IconButton(
+                tooltip: '搜索视频',
+                icon: const Icon(Icons.search_rounded),
+                onPressed: () => AppNavigator.toSearch(),
+              ),
+              IconButton(
                 tooltip: '新番預告',
                 icon: const Icon(Icons.cast_rounded),
                 onPressed: () => AppNavigator.toSearch(category: '新番預告'),
-              ),
-              IconButton(
-                tooltip: '搜索番剧与作者',
-                icon: const Icon(Icons.search_rounded),
-                onPressed: () => AppNavigator.toSearch(),
               ),
               IconButton(
                 tooltip: '我的 Hanime1',
@@ -114,18 +125,24 @@ class Hanime1MainView extends StatelessWidget {
               ),
             ],
           ),
-          body: Obx(() {
-            final currentIdx = ctrl.currentTabIndex.value;
-            return IndexedStack(
-              index: currentIdx,
-              children: <Widget>[
-                const Hanime1HomeTab(),
-                const Hanime1RankingTab(),
-                const Hanime1SubscriptionsTab(),
-                Hanime1ProfileTab(onSwitchTo91: onSwitchTo91),
-              ],
-            );
-          }),
+          body: Column(
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                child: Obx(() {
+                  final rootCtrl = RootController.to;
+                  return SourceSwitcherPill(
+                    platforms: AppPlatform.values,
+                    activePlatform: rootCtrl.platform.value,
+                    onSelected: rootCtrl.switchTo,
+                  );
+                }),
+              ),
+              Expanded(
+                child: _LazyHanime1Tabs(ctrl: ctrl, onSwitchTo91: onSwitchTo91),
+              ),
+            ],
+          ),
           // 91 与 Hanime1 版面共用应用主题定义的 Material 3 导航样式。
           bottomNavigationBar: isWide
               ? null
@@ -136,8 +153,52 @@ class Hanime1MainView extends StatelessWidget {
                     destinations: destinations,
                   ),
                 ),
-        ),
+        );
+    return Obx(
+      () => AdaptiveSiteNavigation(
+        destinations: destinations,
+        selectedIndex: ctrl.currentTabIndex.value,
+        onSelected: ctrl.switchTab,
+        child: scaffold,
       ),
     );
+  }
+}
+
+/// 懒挂载 Hanime1 四个子 Tab，避免冷启动时一次性实例化全部未访问页面。
+class _LazyHanime1Tabs extends StatefulWidget {
+  const _LazyHanime1Tabs({required this.ctrl, required this.onSwitchTo91});
+
+  final Hanime1Controller ctrl;
+  final VoidCallback onSwitchTo91;
+
+  @override
+  State<_LazyHanime1Tabs> createState() => _LazyHanime1TabsState();
+}
+
+class _LazyHanime1TabsState extends State<_LazyHanime1Tabs> {
+  final List<bool> _visited = <bool>[true, false, false, false];
+
+  @override
+  Widget build(BuildContext context) {
+    return Obx(() {
+      final currentIdx = widget.ctrl.currentTabIndex.value;
+      if (currentIdx >= 0 && currentIdx < _visited.length) {
+        _visited[currentIdx] = true;
+      }
+      return IndexedStack(
+        index: currentIdx,
+        children: <Widget>[
+          const Hanime1HomeTab(),
+          _visited[1] ? const Hanime1RankingTab() : const SizedBox.shrink(),
+          _visited[2]
+              ? const Hanime1SubscriptionsTab()
+              : const SizedBox.shrink(),
+          _visited[3]
+              ? Hanime1ProfileTab(onSwitchTo91: widget.onSwitchTo91)
+              : const SizedBox.shrink(),
+        ],
+      );
+    });
   }
 }

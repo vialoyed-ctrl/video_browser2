@@ -1,6 +1,7 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
+import '../../../core/app_theme.dart';
 import '../../../data/models/pornhub_models.dart';
 
 /// Shared two-column playlist card with a wide cover and video count.
@@ -29,12 +30,12 @@ class PornHubPlaylistCard extends StatelessWidget {
       ),
     );
     return Material(
-      color: selected ? colors.primaryContainer : colors.surfaceContainerHigh,
+      color: selected ? colors.primaryContainer : colors.surfaceContainerLow,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(AppRadius.md + 2),
         side: BorderSide(
-          color: selected ? colors.primary : colors.outlineVariant,
-          width: selected ? 1.5 : 0.5,
+          color: selected ? colors.primary : context.cCardBorder,
+          width: selected ? 1.5 : 0.8,
         ),
       ),
       clipBehavior: Clip.antiAlias,

@@ -14,6 +14,7 @@ import '../../../data/models/video_item.dart';
 import '../../../data/sources/hanime1_source.dart';
 import '../../../data/sources/video_source.dart';
 import '../../../routes/app_navigator.dart';
+import '../../../services/preload_service.dart';
 import '../widgets/hanime1_pagination.dart';
 
 class Hanime1PlaylistView extends StatefulWidget {
@@ -98,7 +99,13 @@ class _Hanime1PlaylistViewState extends State<Hanime1PlaylistView> {
                 coverUrl: result.coverUrl,
                 videoCount: result.videoCount,
                 viewsText: result.viewsText,
-                items: [..._playlist!.items, ...result.items],
+                items: () {
+                  final seen = _playlist!.items.map((e) => e.id).toSet();
+                  return <VideoItem>[
+                    ..._playlist!.items,
+                    ...result!.items.where((e) => seen.add(e.id)),
+                  ];
+                }(),
                 page: result.page,
                 hasMore: result.hasMore,
                 sort: result.sort,
@@ -133,7 +140,7 @@ class _Hanime1PlaylistViewState extends State<Hanime1PlaylistView> {
         color: theme.colorScheme.primary,
         onRefresh: () => _load(),
         child: PullToNextPage(
-          hasNext: (_playlist?.totalPages ?? 1) > _page,
+          hasNext: _playlist?.hasMore ?? false,
           isLoading: _loading,
           onNext: () => _load(page: _page + 1, append: true),
           child: CustomScrollView(
@@ -177,6 +184,7 @@ class _Hanime1PlaylistViewState extends State<Hanime1PlaylistView> {
                           ),
                         ),
                         itemBuilder: (context, index) => _PlaylistVideoTile(
+                          key: ValueKey(pageItems[index].id),
                           video: pageItems[index],
                           onTap: () => _play(pageItems[index]),
                         ),
@@ -233,6 +241,7 @@ class _Hanime1PlaylistViewState extends State<Hanime1PlaylistView> {
                 CachedNetworkImage(
                   imageUrl: cover,
                   fit: BoxFit.cover,
+                  memCacheWidth: 800,
                   httpHeaders: const {'Referer': 'https://hanime1.me/'},
                   errorWidget: (_, _, _) =>
                       ColoredBox(color: context.cImagePlaceholder),
@@ -323,7 +332,11 @@ class _Hanime1PlaylistViewState extends State<Hanime1PlaylistView> {
 }
 
 class _PlaylistVideoTile extends StatelessWidget {
-  const _PlaylistVideoTile({required this.video, required this.onTap});
+  const _PlaylistVideoTile({
+    super.key,
+    required this.video,
+    required this.onTap,
+  });
 
   final VideoItem video;
   final VoidCallback onTap;
@@ -333,6 +346,7 @@ class _PlaylistVideoTile extends StatelessWidget {
     final theme = Theme.of(context);
     final views = video.viewsStr ?? '';
     return InkWell(
+      onTapDown: (_) => PreloadService.instance.touchDown(video),
       onTap: onTap,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 10),
@@ -350,6 +364,7 @@ class _PlaylistVideoTile extends StatelessWidget {
                         CachedNetworkImage(
                           imageUrl: video.thumbnailUrl!,
                           fit: BoxFit.cover,
+                          memCacheWidth: 480,
                           httpHeaders: const {'Referer': 'https://hanime1.me/'},
                           errorWidget: (_, _, _) =>
                               ColoredBox(color: context.cImagePlaceholder),

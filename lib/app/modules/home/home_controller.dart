@@ -11,6 +11,7 @@ import '../../data/sources/site91md_source.dart';
 import '../../data/sources/video_source.dart';
 import '../../routes/app_routes.dart';
 import '../../services/preload_service.dart';
+import '../root/root_controller.dart';
 import '../search/search_controller.dart' as search_module;
 
 class HomeController extends GetxController {
@@ -38,7 +39,11 @@ class HomeController extends GetxController {
   Future<void> loadSite91mdCategories({bool refresh = false}) async {
     final source = _source.value;
     final generation = ++_navigationGeneration;
-    if (source is! Site91MdSource) return;
+    if (source is! Site91MdSource) {
+      loadingSite91mdCategories.value = false;
+      site91mdCategoriesError.value = null;
+      return;
+    }
     loadingSite91mdCategories.value = true;
     site91mdCategoriesError.value = null;
     try {
@@ -132,11 +137,16 @@ class HomeController extends GetxController {
     Get.replace<VideoSource>(newSource);
     currentChannel.value = ChannelType.home;
     currentCategory.value = null;
+    videos.clear();
+    _seenVideoIds.clear();
+    _page = 0;
     hotKeywords.clear();
     site91mdCategories.clear();
     loadSite91mdCategories();
     loadFirstPage(supersede: true);
-    loadHotKeywords();
+    if (newSource.id != 'site91md') {
+      loadHotKeywords();
+    }
   }
 
   @override
@@ -145,7 +155,9 @@ class HomeController extends GetxController {
     scroll.addListener(_onScroll);
     loadSite91mdCategories();
     loadFirstPage();
-    loadHotKeywords();
+    if (_source.value.id != 'site91md') {
+      loadHotKeywords();
+    }
   }
 
   @override
@@ -200,12 +212,14 @@ class HomeController extends GetxController {
           .where((v) => _seenVideoIds.add(v.id))
           .toList();
       videos.assignAll(newItems);
-      PreloadService.instance.preloadList(newItems, isNewPage: true);
+      _schedulePreload(newItems, isNewPage: true, generation: generation);
       _page = page;
       currentPage.value = page;
       hasMore.value = result.hasMore;
 
-      if (scroll.hasClients) {
+      if (scroll.hasClients &&
+          scroll.positions.length == 1 &&
+          scroll.position.hasContentDimensions) {
         scroll.jumpTo(0);
       }
     } catch (e) {
@@ -226,7 +240,7 @@ class HomeController extends GetxController {
   }
 
   /// 触底加载下一页（全量过滤重复条目，若全重叠则自动翻下一页）
-  Future<void> loadMore() async {
+  Future<void> loadMore({int emptyOverlapHops = 0}) async {
     if (_inFlight || !hasMore.value || loadingFirst.value) return;
     _inFlight = true;
     final generation = paging.requestGeneration;
@@ -255,15 +269,15 @@ class HomeController extends GetxController {
         _page = targetPage;
         currentPage.value = targetPage;
         hasMore.value = result.hasMore;
-        PreloadService.instance.preloadList(newItems, isNewPage: false);
+        _schedulePreload(newItems, isNewPage: false, generation: generation);
       } else {
-        // 如果拉到了条目但全部已存在于界面中（如官网分类交集），尝试再探一页
-        if (result.hasMore && targetPage < 50) {
+        // 如果拉到了条目但全部已存在于界面中（如官网分类交集），尝试再探一页（最多连续 3 页）
+        if (result.hasMore && emptyOverlapHops < 3 && targetPage < 50) {
           _page = targetPage;
           currentPage.value = targetPage;
           _inFlight = false;
           loadingMore.value = false;
-          await loadMore();
+          await loadMore(emptyOverlapHops: emptyOverlapHops + 1);
           return;
         } else {
           hasMore.value = false;
@@ -279,6 +293,23 @@ class HomeController extends GetxController {
         _inFlight = false;
       }
     }
+  }
+
+  void _schedulePreload(
+    List<VideoItem> items, {
+    required bool isNewPage,
+    required int generation,
+  }) {
+    if (items.isEmpty) return;
+    final sample = items.take(4).toList(growable: false);
+    Future<void>.delayed(const Duration(milliseconds: 1200), () {
+      if (isClosed || !paging.isCurrent(generation)) return;
+      if (Get.isRegistered<RootController>() &&
+          RootController.to.platform.value.id != _source.value.id) {
+        return;
+      }
+      PreloadService.instance.preloadList(sample, isNewPage: isNewPage);
+    });
   }
 
   Future<void> retryOrLoadMore() async {
@@ -331,10 +362,21 @@ class HomeController extends GetxController {
   }
 
   void _onScroll() {
-    if (!scroll.hasClients) return;
+    if (!scroll.hasClients ||
+        _inFlight ||
+        !hasMore.value ||
+        loadingFirst.value ||
+        loadMoreError.value != null) {
+      return;
+    }
     final position = scroll.position;
-    if (position.pixels >= position.maxScrollExtent - 240) {
-      if (loadMoreError.value == null) loadMore();
+    if (!position.hasContentDimensions ||
+        position.maxScrollExtent <= 0 ||
+        position.pixels <= 0) {
+      return;
+    }
+    if (position.pixels >= position.maxScrollExtent - 1000) {
+      loadMore();
     }
   }
 }

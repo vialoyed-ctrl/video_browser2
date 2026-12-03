@@ -425,6 +425,12 @@ class SearchController extends GetxController {
 
   void resetAll() {
     _debounce?.cancel();
+    paging.invalidateRequests();
+    _inFlight = false;
+    _pendingSearch = false;
+    loading.value = false;
+    pageLoading.value = false;
+    _failedPage = null;
     input.clear();
     keyword.value = '';
     searchType.value = SearchType.videoName;
@@ -613,13 +619,14 @@ class SearchController extends GetxController {
   ///
   /// hanime1 只保留播放时的极速加载（`HlsCacheProxy`，在播放页 `_open` 里独立
   /// 触发），所以这里跳过不影响起播体验。
-  void _preloadResults(List<VideoItem> items) {
+  void _preloadResults(List<VideoItem> items, {bool isNewPage = true}) {
     if (items.isEmpty) return;
+    final head = items.take(4).toList(growable: false);
     if (isHanime1) {
-      PreloadService.instance.preResolveStreamUrls(items.take(4).toList());
+      PreloadService.instance.preResolveStreamUrls(head);
       return;
     }
-    PreloadService.instance.preloadList(items, isNewPage: true);
+    PreloadService.instance.preloadList(head, isNewPage: isNewPage);
   }
 
   /// 跳转至指定页码（对齐官网点击页码或跳页）
@@ -647,7 +654,7 @@ class SearchController extends GetxController {
       } else {
         results.assignAll(result.items);
       }
-      _preloadResults(result.items);
+      _preloadResults(result.items, isNewPage: !append);
       if (selectedAuthor.value == null && result.users.isNotEmpty) {
         searchedUsers.assignAll(result.users);
       }
@@ -681,6 +688,10 @@ class SearchController extends GetxController {
       if (paging.isCurrent(currentRequestId)) {
         pageLoading.value = false;
         _inFlight = false;
+        if (_pendingSearch) {
+          _pendingSearch = false;
+          runSearch(allowEmptyHanime1: isHanime1);
+        }
       }
     }
   }

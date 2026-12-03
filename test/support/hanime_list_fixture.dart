@@ -41,7 +41,12 @@ class HanimeListFixture extends Hanime1Source {
   final subArguments = <Map<String, Object?>>[];
   final subRequests = <Completer<Hanime1SubscriptionData>>[];
   @override
-  Future<VideoPage> fetchRankingList(String sortName, {int page = 1}) {
+  Future<VideoPage> fetchRankingList(
+    String sortName, {
+    int page = 1,
+    bool forceRefresh = false,
+    void Function(VideoPage fresh)? onRevalidated,
+  }) {
     rankArguments.add((sortName, page));
     final pending = Completer<VideoPage>();
     rankRequests.add(pending);
@@ -58,6 +63,7 @@ class HanimeListFixture extends Hanime1Source {
     String duration = '',
     List<String> tags = const [],
     bool broad = false,
+    bool forceRefresh = false,
   }) {
     subArguments.add({
       'page': page,

@@ -33,19 +33,23 @@ class SliverPornHubGrid extends StatelessWidget {
       return const SliverToBoxAdapter(child: SizedBox.shrink());
     }
 
-    return VideoGridSliver(
-      items: videos,
-      availableWidth: MediaQuery.sizeOf(context).width,
-      padding: padding,
-      itemBuilder: (context, video) {
-        return BiliVideoCardV(
-          video: video,
-          onTap: () => AppNavigator.toPlayer(video),
-          onAuthorTap: () =>
-              AppNavigator.toPornHubAuthor(video.author, path: video.authorUrl),
-          onDownload: onDownload == null ? null : () => onDownload!(video),
-        );
-      },
+    return SliverLayoutBuilder(
+      builder: (context, constraints) => VideoGridSliver(
+        items: videos,
+        availableWidth: constraints.crossAxisExtent,
+        padding: padding,
+        itemBuilder: (context, video) {
+          return BiliVideoCardV(
+            video: video,
+            onTap: () => AppNavigator.toPlayer(video),
+            onAuthorTap: () => AppNavigator.toPornHubAuthor(
+              video.author,
+              path: video.authorUrl,
+            ),
+            onDownload: onDownload == null ? null : () => onDownload!(video),
+          );
+        },
+      ),
     );
   }
 }
@@ -110,9 +114,10 @@ class PornHubErrorBlock extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 40),
-      child: Column(
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 40),
+        child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           Icon(
@@ -133,6 +138,7 @@ class PornHubErrorBlock extends StatelessWidget {
             FilledButton.tonal(onPressed: onRetry, child: const Text('重试')),
           ],
         ],
+        ),
       ),
     );
   }

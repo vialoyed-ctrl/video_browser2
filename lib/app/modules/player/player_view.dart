@@ -24,6 +24,8 @@ import '../../core/responsive_utils.dart';
 import '../../data/models/hanime1_models.dart';
 import '../../data/models/video_item.dart';
 import '../../data/sources/hanime1_source.dart';
+import '../../data/sources/taiav_source.dart';
+import '../taiav/views/taiav_subpages.dart';
 import '../../data/sources/video_source.dart';
 import '../hanime1/widgets/hanime1_card_h.dart';
 import '../pornhub/views/pornhub_video_info_panel.dart';
@@ -50,6 +52,7 @@ class PlayerView extends StatefulWidget {
 class _PlayerViewState extends State<PlayerView> {
   late final String _tag;
   late final PlayerController controller;
+  bool _isExitingFullscreen = false;
 
   /// Hanime1 播放页的 Tab 下标（0 = 相關影片，1 = 評論）。
   ///
@@ -91,7 +94,13 @@ class _PlayerViewState extends State<PlayerView> {
   @override
   void dispose() {
     AppLogger.i('PlayerView', '👋 销毁 PlayerView (tag: $_tag)');
-    Get.delete<PlayerController>(tag: _tag);
+    controller.stop().ignore();
+    final tag = _tag;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (Get.isRegistered<PlayerController>(tag: tag)) {
+        Get.delete<PlayerController>(tag: tag);
+      }
+    });
     super.dispose();
   }
 
@@ -110,8 +119,14 @@ class _PlayerViewState extends State<PlayerView> {
             controller.stop();
             return;
           }
+          if (_isExitingFullscreen) return;
           if (controller.isFullscreen.value) {
-            await controller.exitFullscreen();
+            _isExitingFullscreen = true;
+            try {
+              await controller.exitFullscreen();
+            } finally {
+              _isExitingFullscreen = false;
+            }
           }
         },
         child: Scaffold(
@@ -948,6 +963,10 @@ class _PlayerViewState extends State<PlayerView> {
         return _buildPornHubVideoInfo(context);
       }
 
+      if (SourceRegistry.isTaiAvVideo(v)) {
+        return _buildTaiAvVideoInfo(context, v);
+      }
+
       return Padding(
         padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
         child: Column(
@@ -1391,6 +1410,136 @@ class _PlayerViewState extends State<PlayerView> {
         ],
       );
     });
+  }
+
+  Widget _buildTaiAvVideoInfo(BuildContext context, VideoItem v) {
+    final cs = Theme.of(context).colorScheme;
+    final video = v;
+    final src = SourceRegistry.byId('taiav');
+    final episodes =
+        src is TaiAvSource ? src.episodesFor(video.id) : const <VideoItem>[];
+    final desc = (video.description ?? '').trim();
+    final tags = video.tags;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            video.title,
+            style: const TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+              height: 1.3,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              if ((video.publishedAt ?? '').isNotEmpty) ...[
+                Icon(Icons.schedule_rounded, size: 14, color: context.cTextSub),
+                const SizedBox(width: 4),
+                Text(
+                  video.publishedAt!,
+                  style: TextStyle(fontSize: 12, color: context.cTextSub),
+                ),
+                const SizedBox(width: 12),
+              ],
+              if ((video.durationStr ?? '').isNotEmpty) ...[
+                Icon(Icons.timer_outlined, size: 14, color: context.cTextSub),
+                const SizedBox(width: 4),
+                Text(
+                  video.durationStr!,
+                  style: TextStyle(fontSize: 12, color: context.cTextSub),
+                ),
+              ],
+            ],
+          ),
+          if (episodes.length > 1) ...[
+            const SizedBox(height: 12),
+            Text(
+              '剧集选集 (${episodes.length} 集)',
+              style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 8),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (var i = 0; i < episodes.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 8),
+                    ChoiceChip(
+                      label: Text('第 ${i + 1} 集'),
+                      selected: episodes[i].id == video.id,
+                      showCheckmark: false,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) {
+                        if (episodes[i].id != video.id) {
+                          controller.switchVideo(episodes[i]);
+                        }
+                      },
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+          if (desc.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: cs.outlineVariant.withValues(alpha: 0.4),
+                  width: 0.8,
+                ),
+              ),
+              child: Text(
+                desc,
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.45,
+                  color: context.cTextSub,
+                ),
+              ),
+            ),
+          ],
+          if (tags.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: tags
+                  .map(
+                    (tag) => ActionChip(
+                      label: Text('#$tag'),
+                      visualDensity: VisualDensity.compact,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      onPressed: () {
+                        if (src is TaiAvSource) {
+                          Get.to<void>(
+                            () => TaiavFeedListPage(
+                              title: '#$tag',
+                              path: '/cn/tag/${Uri.encodeComponent(tag)}',
+                              source: src,
+                            ),
+                          );
+                        }
+                      },
+                    ),
+                  )
+                  .toList(growable: false),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   Widget _buildSite91MdVideoInfo(BuildContext context, VideoItem video) {

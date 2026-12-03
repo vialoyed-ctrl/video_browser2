@@ -17,7 +17,10 @@ import '../../../widgets/retained_page_sliver.dart';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 
+import '../../../core/responsive_utils.dart';
+import '../../../shared/widgets/shimmer_skeleton.dart';
 import '../../../widgets/adaptive_card_grid.dart';
 
 import 'package:get/get.dart';
@@ -78,20 +81,32 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
     return Obx(() {
       if (!_ctrl.isLoggedIn) return const PornHubLoginForm();
 
-      if (_ctrl.isLoadingSubscriptions.value && _ctrl.subscriptions.isEmpty) {
-        return const Center(child: CircularProgressIndicator());
+      final hasFeedOrLoading =
+          _ctrl.feedVideos.isNotEmpty || _ctrl.isLoadingFeed.value;
+      if (_ctrl.isLoadingSubscriptions.value &&
+          _ctrl.subscriptions.isEmpty &&
+          !hasFeedOrLoading) {
+        return ShimmerVideoGrid(
+          crossAxisCount: ResponsiveLayout.isWideScreen(context) ? 4 : 2,
+        );
       }
-      if (_ctrl.subscriptions.isEmpty) {
+      final subError = _ctrl.subscriptionsError.value;
+      if (_ctrl.subscriptions.isEmpty &&
+          subError != null &&
+          subError.isNotEmpty &&
+          !hasFeedOrLoading) {
         return PornHubErrorBlock(
-          message: _ctrl.subscriptionsError.value ?? '未获取到订阅',
+          message: subError,
           onRetry: () => _ctrl.loadSubscriptions(refresh: true),
         );
       }
 
       return Column(
         children: <Widget>[
-          Obx(() => _buildCreatorBar(context)),
-          const Divider(height: 1),
+          if (_ctrl.subscriptions.isNotEmpty) ...[
+            Obx(() => _buildCreatorBar(context)),
+            const Divider(height: 1),
+          ],
           Obx(
             () => _ctrl.selectedCreator.value == PornHubController.allSubs
                 ? const SizedBox.shrink()
@@ -541,7 +556,9 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
       _ctrl.selectedCreator.value;
 
       if (loading && videos.isEmpty) {
-        return const Center(child: CircularProgressIndicator());
+        return ShimmerVideoGrid(
+          crossAxisCount: ResponsiveLayout.isWideScreen(context) ? 4 : 2,
+        );
       }
       if (videos.isEmpty) {
         return RefreshIndicator(
@@ -570,6 +587,7 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
           },
           child: CustomScrollView(
             controller: _feedScroll,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(300),
             physics: const AlwaysScrollableScrollPhysics(
               parent: BouncingScrollPhysics(),
             ),
@@ -612,6 +630,9 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
                 key: ValueKey('${_ctrl.selectedCreator.value}:$isClips'),
                 items: List.of(videos),
                 page: isClips ? _ctrl.clipsPage : _ctrl.feedPage,
+                preserveEmptyAppend: isClips ? false : _ctrl.feedLastLoadWasAppend,
+                replacementGeneration:
+                    isClips ? 0 : _ctrl.feedReplacementGeneration.value,
                 footer: PornHubListFooter(
                   isLoadingMore: loading,
                   currentPage: isClips ? _ctrl.clipsPage : _ctrl.feedPage,

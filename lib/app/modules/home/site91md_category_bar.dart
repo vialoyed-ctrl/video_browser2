@@ -143,8 +143,10 @@ class _Site91MdCategoryBarState extends State<Site91MdCategoryBar> {
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(20),
         side: BorderSide(
-          color: selected ? colors.primary : colors.outlineVariant,
-          width: selected ? 1 : .5,
+          color: selected
+              ? colors.primary
+              : colors.outlineVariant.withValues(alpha: 0.5),
+          width: selected ? 1 : .8,
         ),
       ),
       child: InkWell(

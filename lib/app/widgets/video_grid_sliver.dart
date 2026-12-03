@@ -43,6 +43,7 @@ class VideoGridSliver extends StatelessWidget {
           delegate: SliverChildBuilderDelegate(
             (context, index) => itemBuilder(context, items[index]),
             childCount: items.length,
+            addAutomaticKeepAlives: false,
           ),
         ),
       );

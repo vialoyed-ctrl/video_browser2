@@ -18,6 +18,8 @@ import '../../data/models/video_item.dart';
 import '../../data/sources/hanime1_source.dart';
 import '../../services/hanime1_auth_service.dart';
 import '../../services/preload_service.dart';
+import '../../services/smart_preload_service.dart';
+import '../root/root_controller.dart';
 
 class Hanime1Controller extends GetxController {
   static Hanime1Controller get to => Get.find<Hanime1Controller>();
@@ -96,6 +98,7 @@ class Hanime1Controller extends GetxController {
           isLoadingSub.value = false;
           return;
         }
+        _source.clearAccountCaches();
         _subPage = 1;
         subscriptionsPaging.recordSuccess(append: false);
         subVideos.clear();
@@ -106,6 +109,20 @@ class Hanime1Controller extends GetxController {
         hasMoreSub.value = false;
         subscriptionsError.value = null;
         isLoadingSub.value = false;
+        if (currentTabIndex.value == 2) {
+          unawaited(loadSubscriptions(forceRefresh: true));
+        }
+
+        // 同步「我的」页状态：登出或换号时清空旧资料；UID 延迟恢复时自动重拉。
+        if (!auth.isLoggedIn.value) {
+          clearUserProfile();
+        } else if (auth.userId.value.isNotEmpty &&
+            auth.userId.value != _userId) {
+          clearUserProfile();
+          if (currentTabIndex.value == 3) {
+            unawaited(loadUserProfile(force: true));
+          }
+        }
       },
     );
   }
@@ -135,6 +152,8 @@ class Hanime1Controller extends GetxController {
 
   int _homeRequest = 0, _profileRequest = 0, _userEpoch = 0;
   String _userId = '';
+  final Set<String> _inFlightUserTabs = <String>{};
+  final Map<String, int> _userTabRequests = <String, int>{};
 
   bool _currentUser(String uid, int epoch) =>
       !isClosed &&
@@ -148,45 +167,72 @@ class Hanime1Controller extends GetxController {
     _userId = uid;
   }
 
+  Timer? _creatorDebounce;
+
   @override
   void onClose() {
+    _creatorDebounce?.cancel();
     _subscriptionAccountWorker?.dispose();
     _homeRequest++;
     _profileRequest++;
     rankingPaging.invalidateRequests();
     subscriptionsPaging.invalidateRequests();
     _userEpoch++;
+    _inFlightUserTabs.clear();
+    _userTabRequests.clear();
     super.onClose();
   }
 
   void switchTab(int index) {
     currentTabIndex.value = index;
+    SmartPreloadService.instance.onContextChanged(AppPlatform.hanime1, index);
     if (index == 1 && rankingVideos.isEmpty) {
       loadRanking(rankingTabs[currentRankTabIndex.value]);
     } else if (index == 2 && subData.value == null) {
       loadSubscriptions();
-    } else if (index == 3) {
-      // 「我的」页数据带用户态，切进来就刷一次（登录状态可能刚变过）。
+    } else if (index == 3 &&
+        userProfile.value == null &&
+        !isLoadingProfile.value) {
       loadUserProfile();
     }
   }
 
   // ================= 首页逻辑 =================
-  Future<void> loadHomeData() async {
+  Future<void> loadHomeData({bool forceRefresh = false}) async {
     if (isClosed) return;
     final request = ++_homeRequest;
     isLoadingHome.value = true;
     homeError.value = null;
     try {
-      final data = await _source.fetchHomeStructured();
+      final data = await _source.fetchHomeStructured(
+        forceRefresh: forceRefresh,
+        onRevalidated: (fresh) {
+          if (isClosed || request != _homeRequest) return;
+          homeData.value = fresh;
+        },
+      );
       if (isClosed || request != _homeRequest) return;
       if (data != null && (data.sections.isNotEmpty || data.hero != null)) {
         homeData.value = data;
         final videos = <VideoItem>[
           if (data.hero != null) data.hero!.toVideoItem(),
-          ...data.sections.expand((section) => section.items),
+          ...data.sections.expand((section) => section.items).take(4),
         ];
-        PreloadService.instance.preloadList(videos, isNewPage: true);
+        if (videos.isNotEmpty && currentTabIndex.value == 0) {
+          final sample = videos.take(2).toList(growable: false);
+          Future<void>.delayed(const Duration(milliseconds: 1200), () {
+            if (isClosed ||
+                request != _homeRequest ||
+                currentTabIndex.value != 0) {
+              return;
+            }
+            if (Get.isRegistered<RootController>() &&
+                !RootController.to.isHanime1) {
+              return;
+            }
+            PreloadService.instance.preloadList(sample, isNewPage: true);
+          });
+        }
       } else {
         homeError.value = '首页数据获取为空，请下拉重试';
       }
@@ -211,6 +257,7 @@ class Hanime1Controller extends GetxController {
     bool isRefresh = true,
     int? page,
     bool append = false,
+    bool forceRefresh = false,
   }) async {
     if (isClosed) return;
     final requestedPage = page ?? (isRefresh ? 1 : _rankPage);
@@ -221,6 +268,17 @@ class Hanime1Controller extends GetxController {
       final pageData = await _source.fetchRankingList(
         sortName,
         page: requestedPage,
+        forceRefresh: forceRefresh,
+        onRevalidated: requestedPage == 1 && !append
+            ? (fresh) {
+                if (isClosed || !rankingPaging.isCurrent(request)) return;
+                rankingPaging.recordSuccess(append: false);
+                rankingVideos.assignAll(fresh.items);
+                rankingPage.value = fresh.page;
+                rankingTotalPages.value = fresh.totalPages;
+                hasMoreRanking.value = fresh.hasMore;
+              }
+            : null,
       );
       if (isClosed || !rankingPaging.isCurrent(request)) return;
       rankingPaging.recordSuccess(append: append);
@@ -230,10 +288,22 @@ class Hanime1Controller extends GetxController {
         rankingVideos.assignAll(pageData.items);
       }
       _rankPage = pageData.page;
-      PreloadService.instance.preloadList(
-        pageData.items,
-        isNewPage: requestedPage == 1,
-      );
+      if (pageData.items.isNotEmpty && currentTabIndex.value == 1) {
+        final sample = pageData.items
+            .take(2)
+            .toList(growable: false);
+        Future<void>.delayed(const Duration(milliseconds: 1200), () {
+          if (isClosed ||
+              !rankingPaging.isCurrent(request) ||
+              currentTabIndex.value != 1) {
+            return;
+          }
+          PreloadService.instance.preloadList(
+            sample,
+            isNewPage: requestedPage == 1,
+          );
+        });
+      }
       rankingPage.value = pageData.page;
       rankingTotalPages.value = pageData.totalPages;
       hasMoreRanking.value = pageData.hasMore;
@@ -263,6 +333,7 @@ class Hanime1Controller extends GetxController {
     bool isRefresh = true,
     int? page,
     bool append = false,
+    bool forceRefresh = false,
   }) async {
     if (isClosed) return;
     final requestedPage = page ?? (isRefresh ? 1 : _subPage);
@@ -283,6 +354,7 @@ class Hanime1Controller extends GetxController {
         duration: subscriptionDuration.value,
         tags: subscriptionTags.toList(growable: false),
         broad: subscriptionBroad.value,
+        forceRefresh: forceRefresh,
       );
       if (isClosed || !subscriptionsPaging.isCurrent(request)) return;
       subData.value = data;
@@ -293,10 +365,6 @@ class Hanime1Controller extends GetxController {
         subVideos.assignAll(data.items);
       }
       _subPage = data.page;
-      PreloadService.instance.preloadList(
-        data.items,
-        isNewPage: requestedPage == 1,
-      );
       subscriptionsPage.value = data.page;
       subscriptionsTotalPages.value = data.totalPages;
       hasMoreSub.value = data.hasMore;
@@ -322,7 +390,14 @@ class Hanime1Controller extends GetxController {
 
   void selectCreator(String? creatorName) {
     if (selectedCreator.value == creatorName) return;
-    loadSubscriptions(creatorQuery: creatorName);
+    selectedCreator.value = creatorName;
+    _subPage = 1;
+    _creatorDebounce?.cancel();
+    _creatorDebounce = Timer(const Duration(milliseconds: 150), () {
+      if (!isClosed) {
+        loadSubscriptions(creatorQuery: creatorName);
+      }
+    });
   }
 
   void setSubscriptionFilter(String type, String value) {
@@ -349,12 +424,21 @@ class Hanime1Controller extends GetxController {
 
   // ================= 我的 Hanime1 逻辑 =================
 
+  Future<String> _resolveUidOrRecover() async {
+    if (!Get.isRegistered<Hanime1AuthService>()) return '';
+    final auth = Hanime1AuthService.to;
+    if (!auth.isLoggedIn.value) return '';
+    final existing = auth.userId.value.trim();
+    if (existing.isNotEmpty) return existing;
+    return (await auth.ensureUserId()).trim();
+  }
+
   /// 拉取官网 `/user/{uid}`。
   ///
   /// 未登录时直接清空 —— 官网未登录访问底栏第 4 项会跳 `/login`，
   /// 这里对应「资料区显示未登录 + 不请求」。
   Future<void> loadUserProfile({bool force = false}) async {
-    if (isClosed) return;
+    if (isClosed || !Get.isRegistered<Hanime1AuthService>()) return;
     final auth = Hanime1AuthService.to;
 
     if (!auth.isLoggedIn.value) {
@@ -362,35 +446,43 @@ class Hanime1Controller extends GetxController {
       return;
     }
 
-    final uid = auth.userId.value;
+    if (isLoadingProfile.value) return;
+
+    var uid = auth.userId.value.trim();
     if (uid.isEmpty) {
-      profileError.value = '登录会话缺少 UID，请重新登录';
-      return;
+      isLoadingProfile.value = true;
+      profileError.value = null;
+      uid = (await auth.ensureUserId(force: force)).trim();
+      if (isClosed) return;
+      if (!auth.isLoggedIn.value) {
+        clearUserProfile();
+        isLoadingProfile.value = false;
+        return;
+      }
+      if (uid.isEmpty) {
+        clearUserProfile();
+        profileError.value = '登录会话缺少 UID，请重新登录';
+        isLoadingProfile.value = false;
+        return;
+      }
     }
 
     _ensureUser(uid);
-    if (isLoadingProfile.value) return;
-    if (!force && userProfile.value != null) return;
+    if (!force && userProfile.value != null) {
+      isLoadingProfile.value = false;
+      return;
+    }
 
     final epoch = _userEpoch, request = ++_profileRequest;
     isLoadingProfile.value = true;
     profileError.value = null;
     try {
-      final profile = await _source.fetchUserProfile(uid);
+      final profile = await _source.fetchUserProfile(uid, forceRefresh: force);
       if (!_currentUser(uid, epoch) || request != _profileRequest) return;
       if (profile == null || !profile.hasAnything) {
         profileError.value = '未能获取「我的」页数据，请稍后重试';
       } else {
         userProfile.value = profile;
-
-        // 首屏某些行可能**整行为空** —— 官网对登录态返回的 HTML 不保证 4 行
-        // 都有卡片（实测 `rows=4 (觀看紀錄:12, 稍后观看:12, 点赞的视频:12,
-        // 播放清单:0)`，且曾观察到只解析出 1 行的情形）。
-        // 空行用对应 Tab 的独立分页补一次，保证首頁 4 行都显示得出来。
-        for (final r in profile.rows) {
-          if (r.tabKey.isEmpty || r.items.isNotEmpty) continue;
-          unawaited(loadUserTab(r.tabKey));
-        }
       }
     } catch (e) {
       if (_currentUser(uid, epoch) && request == _profileRequest) {
@@ -404,17 +496,46 @@ class Hanime1Controller extends GetxController {
   }
 
   /// 快捷登录后联动刷新
-  Future<void> loginAndRefresh(String email, String password) async {
+  Future<bool> loginAndRefresh(String email, String password) async {
     final ok = await Hanime1AuthService.to.login(email, password);
     if (ok && !isClosed) {
-      clearUserProfile();
-      if (currentTabIndex.value == 2) {
-        loadSubscriptions();
-      }
-      // 换了账号 → 用户页必须重新拉，不能用上一个人的缓存。
+      _refreshAfterLogin();
+    }
+    return ok;
+  }
+
+  /// WebView / Cookie 导入登录后联动刷新
+  Future<bool> loginWithCookiesAndRefresh(
+    String rawCookie, {
+    String email = '',
+  }) async {
+    final ok = await Hanime1AuthService.to.loginWithCookies(
+      rawCookie,
+      email: email,
+    );
+    if (ok && !isClosed) {
+      _refreshAfterLogin();
+    }
+    return ok;
+  }
+
+  Future<bool> loginFromBrowserAndRefresh(String html, {String email = ''}) async {
+    final ok = await Hanime1AuthService.to.loginFromBrowser(html, email: email);
+    if (ok && !isClosed) {
+      if (currentTabIndex.value == 2) loadSubscriptions();
       loadUserProfile(force: true);
       loadHomeData();
     }
+    return ok;
+  }
+
+  void _refreshAfterLogin() {
+    clearUserProfile();
+    if (currentTabIndex.value == 2) {
+      loadSubscriptions();
+    }
+    loadUserProfile(force: true);
+    loadHomeData();
   }
 
   // ================= 我的 Hanime1：单个 Tab 分页 =================
@@ -431,17 +552,23 @@ class Hanime1Controller extends GetxController {
     final key = tabKey.trim();
     if (isClosed || key.isEmpty) return;
 
-    final auth = Hanime1AuthService.to;
-    if (!auth.isLoggedIn.value) return;
-    final uid = auth.userId.value;
-    if (uid.isEmpty) return;
+    final uid = await _resolveUidOrRecover();
+    if (isClosed || uid.isEmpty) return;
     _ensureUser(uid);
     final epoch = _userEpoch;
 
     final cached = userTabPages[key];
-    if (!force && cached != null && cached.items.isNotEmpty) return;
-    if (loadingUserTab.value == key) return;
+    if (!force &&
+        cached != null &&
+        cached.items.isNotEmpty &&
+        cached.sort == sort) {
+      return;
+    }
+    if (!force && _inFlightUserTabs.contains(key)) return;
 
+    final request = (_userTabRequests[key] ?? 0) + 1;
+    _userTabRequests[key] = request;
+    _inFlightUserTabs.add(key);
     loadingUserTab.value = key;
     try {
       final data = await _source.fetchUserTabPage(
@@ -450,14 +577,19 @@ class Hanime1Controller extends GetxController {
         page: 1,
         sort: sort,
       );
-      if (_currentUser(uid, epoch)) userTabPages[key] = data;
+      if (_currentUser(uid, epoch) && _userTabRequests[key] == request) {
+        userTabPages[key] = data;
+      }
     } catch (error) {
-      if (_currentUser(uid, epoch)) {
+      if (_currentUser(uid, epoch) && _userTabRequests[key] == request) {
         AppLogger.w('Hanime1', '用户列表加载失败: $error', error);
       }
     } finally {
-      if (_currentUser(uid, epoch) && loadingUserTab.value == key) {
-        loadingUserTab.value = '';
+      if (_userTabRequests[key] == request) {
+        _inFlightUserTabs.remove(key);
+        if (_currentUser(uid, epoch) && loadingUserTab.value == key) {
+          loadingUserTab.value = '';
+        }
       }
     }
   }
@@ -466,18 +598,20 @@ class Hanime1Controller extends GetxController {
   Future<void> loadMoreUserTab(String tabKey) async {
     final key = tabKey.trim();
     if (isClosed || key.isEmpty) return;
-    final auth = Hanime1AuthService.to;
-    if (!auth.isLoggedIn.value) return;
-    final uid = auth.userId.value;
-    if (uid.isEmpty) return;
+    final uid = await _resolveUidOrRecover();
+    if (isClosed || uid.isEmpty) return;
     _ensureUser(uid);
     final epoch = _userEpoch;
 
-    if (loadingMoreUserTab.value == key || loadingUserTab.value == key) return;
+    if (loadingMoreUserTab.value == key || _inFlightUserTabs.contains(key)) {
+      return;
+    }
 
     final current = userTabPages[key];
     if (current == null || !current.hasMore) return;
 
+    final request = (_userTabRequests[key] ?? 0) + 1;
+    _userTabRequests[key] = request;
     loadingMoreUserTab.value = key;
     try {
       final next = await _source.fetchUserTabPage(
@@ -487,7 +621,9 @@ class Hanime1Controller extends GetxController {
         sort: current.sort,
       );
 
-      if (!_currentUser(uid, epoch) || !identical(userTabPages[key], current)) {
+      if (!_currentUser(uid, epoch) ||
+          _userTabRequests[key] != request ||
+          !identical(userTabPages[key], current)) {
         return;
       }
       if (next.items.isEmpty) {
@@ -515,11 +651,13 @@ class Hanime1Controller extends GetxController {
         totalPages: next.totalPages,
       );
     } catch (error) {
-      if (_currentUser(uid, epoch)) {
+      if (_currentUser(uid, epoch) && _userTabRequests[key] == request) {
         AppLogger.w('Hanime1', '用户列表加载失败: $error', error);
       }
     } finally {
-      if (_currentUser(uid, epoch) && loadingMoreUserTab.value == key) {
+      if (_currentUser(uid, epoch) &&
+          _userTabRequests[key] == request &&
+          loadingMoreUserTab.value == key) {
         loadingMoreUserTab.value = '';
       }
     }
@@ -529,17 +667,19 @@ class Hanime1Controller extends GetxController {
   Future<void> goToUserTabPage(String tabKey, int page) async {
     final key = tabKey.trim();
     if (isClosed || key.isEmpty || page < 1) return;
-    final auth = Hanime1AuthService.to;
-    if (!auth.isLoggedIn.value || auth.userId.value.isEmpty) return;
-    final uid = auth.userId.value;
+    final uid = await _resolveUidOrRecover();
+    if (isClosed || uid.isEmpty) return;
     _ensureUser(uid);
     final epoch = _userEpoch;
     final current = userTabPages[key];
     if (current == null ||
         current.page == page ||
-        loadingMoreUserTab.value == key) {
+        loadingMoreUserTab.value == key ||
+        _inFlightUserTabs.contains(key)) {
       return;
     }
+    final request = (_userTabRequests[key] ?? 0) + 1;
+    _userTabRequests[key] = request;
     loadingMoreUserTab.value = key;
     try {
       final result = await _source.fetchUserTabPage(
@@ -548,15 +688,19 @@ class Hanime1Controller extends GetxController {
         page: page,
         sort: current.sort,
       );
-      if (_currentUser(uid, epoch) && identical(userTabPages[key], current)) {
+      if (_currentUser(uid, epoch) &&
+          _userTabRequests[key] == request &&
+          identical(userTabPages[key], current)) {
         userTabPages[key] = result;
       }
     } catch (error) {
-      if (_currentUser(uid, epoch)) {
+      if (_currentUser(uid, epoch) && _userTabRequests[key] == request) {
         AppLogger.w('Hanime1', '用户列表加载失败: $error', error);
       }
     } finally {
-      if (_currentUser(uid, epoch) && loadingMoreUserTab.value == key) {
+      if (_currentUser(uid, epoch) &&
+          _userTabRequests[key] == request &&
+          loadingMoreUserTab.value == key) {
         loadingMoreUserTab.value = '';
       }
     }
@@ -567,6 +711,8 @@ class Hanime1Controller extends GetxController {
     _userEpoch++;
     _profileRequest++;
     _userId = '';
+    _inFlightUserTabs.clear();
+    _userTabRequests.clear();
     isLoadingProfile.value = false;
     userProfile.value = null;
     profileError.value = null;

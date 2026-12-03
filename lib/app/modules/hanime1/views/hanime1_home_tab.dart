@@ -8,11 +8,14 @@
 library;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:get/get.dart';
 
 import '../../../core/app_theme.dart';
+import '../../../core/responsive_utils.dart';
 import '../../../data/models/hanime1_models.dart';
 import '../../../routes/app_navigator.dart';
+import '../../../shared/widgets/shimmer_skeleton.dart';
 import '../hanime1_controller.dart';
 import '../widgets/hanime1_card.dart';
 import '../widgets/hanime1_hero_card.dart';
@@ -49,75 +52,50 @@ class _Hanime1HomeTabState extends State<Hanime1HomeTab> {
     final ctrl = Hanime1Controller.to;
 
     return Obx(() {
-      if (ctrl.isLoadingHome.value && ctrl.homeData.value == null) {
-        return Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              CircularProgressIndicator(
-                strokeWidth: 2.5,
-                color: context.cAccent,
-              ),
-              const SizedBox(height: 14),
-              Text(
-                '正在加载 Hanime1 首页内容...',
-                style: TextStyle(fontSize: 13, color: context.cTextSub),
-              ),
-            ],
-          ),
-        );
-      }
-
-      final error = ctrl.homeError.value;
-      if (error != null && ctrl.homeData.value == null) {
-        return Center(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 32),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  Icons.wifi_off_rounded,
-                  size: 48,
-                  color: context.cTextFaint,
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  error,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 13, color: context.cTextSub),
-                ),
-                const SizedBox(height: 16),
-                FilledButton.tonal(
-                  onPressed: ctrl.loadHomeData,
-                  child: const Text('重试'),
-                ),
-              ],
-            ),
-          ),
-        );
-      }
-
       final data = ctrl.homeData.value;
       if (data == null) {
+        if (ctrl.isLoadingHome.value) {
+          return ShimmerVideoGrid(
+            crossAxisCount: ResponsiveLayout.isWideScreen(context) ? 4 : 2,
+          );
+        }
+        final error = ctrl.homeError.value;
+        if (error != null) {
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 32),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(
+                    Icons.wifi_off_rounded,
+                    size: 48,
+                    color: context.cTextFaint,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    error,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 13, color: context.cTextSub),
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton.tonal(
+                    onPressed: () => ctrl.loadHomeData(forceRefresh: true),
+                    child: const Text('重试'),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
         return const SizedBox.shrink();
       }
 
       return RefreshIndicator(
         color: context.cAccent,
-        onRefresh: ctrl.loadHomeData,
-        // 必须用 CustomScrollView + slivers，不能写成
-        //   ListView(children: [...data.sections.map((s) => _buildSection(s))])
-        // 且每个 section 内部再套 GridView.builder(shrinkWrap: true)。
-        //
-        // 那种写法有两个致命问题，叠加后首页会卡死：
-        //   1. ListView(children:) 会一次性构建全部子项，没有懒加载；
-        //   2. 嵌套的 shrinkWrap: true 会强制 GridView 在布局阶段测量并构建
-        //      自己的全部子项。
-        // 首页实测有 144 张卡片（12 个板块 × 12），于是首帧要同时构建 144 个
-        // 卡片 widget、并发 144 个图片请求 —— 这是「特别卡」的主因之一。
-        // 改成 sliver 后由 viewport 按需构建，只有可见的卡片会被 inflate。
+        onRefresh: () => ctrl.loadHomeData(forceRefresh: true),
         child: CustomScrollView(
+          scrollCacheExtent: const ScrollCacheExtent.pixels(300),
           physics: const AlwaysScrollableScrollPhysics(
             parent: BouncingScrollPhysics(),
           ),

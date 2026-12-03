@@ -19,7 +19,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/app_logger.dart';
 import '../../services/background_decode_transformer.dart';
+import '../../services/disk_swr_cache.dart';
 import '../../services/hanime1_auth_service.dart';
+import '../../services/hanime1_web_session.dart';
 import '../models/hanime1_models.dart';
 import '../models/video_item.dart';
 import 'video_source.dart';
@@ -206,12 +208,27 @@ class Hanime1Source implements VideoSource {
   @override
   String get displayName => 'Hanime1 动漫';
 
+  static bool _isHanimeUrlExpired(String url) {
+    if (url.isEmpty) return true;
+    final expRaw = Uri.tryParse(url)?.queryParameters['expires'];
+    final exp = expRaw != null ? int.tryParse(expRaw) : null;
+    if (exp == null) return false;
+    return DateTime.now().millisecondsSinceEpoch ~/ 1000 >= exp - 30;
+  }
+
   @override
   String? getCachedHlsUrl(String videoId) {
-    if (_detailCache.containsKey(videoId)) {
-      return _detailCache[videoId]?.video.hlsUrl;
+    final detail = _detailCache[videoId];
+    if (detail == null) return null;
+    final cachedAt = _detailCacheTime[videoId];
+    if (cachedAt == null ||
+        DateTime.now().difference(cachedAt).inMinutes >= 15 ||
+        _isHanimeUrlExpired(detail.video.hlsUrl)) {
+      _detailCache.remove(videoId);
+      _detailCacheTime.remove(videoId);
+      return null;
     }
-    return null;
+    return detail.video.hlsUrl;
   }
 
   static const String baseUrl = 'https://hanime1.me';
@@ -223,9 +240,33 @@ class Hanime1Source implements VideoSource {
   static const Set<String> _tagEditButtonNames = <String>{'add', 'remove'};
 
   final Dio _dio;
+  late final DiskHtmlCache _publicHtmlCache = DiskHtmlCache(
+    keyPrefix: 'hanime1_html_cache_v1_',
+    logTag: 'Hanime1Source',
+    shouldPersistToDisk: _isPublicCacheableUrl,
+  );
   final Map<String, ({VideoPage value, DateTime expires})> _searchPageCache =
       {};
   final Map<String, Future<VideoPage>> _searchInFlight = {};
+
+  static bool _isPublicCacheableUrl(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return false;
+    final p = uri.path;
+    if (p.contains('/watch') ||
+        p.contains('/subscriptions') ||
+        p.contains('/user/') ||
+        p.contains('/playlist')) {
+      return false;
+    }
+    if (p.isEmpty || p == '/') return true;
+    if (p == '/search') {
+      final q = uri.queryParameters['query']?.trim() ?? '';
+      final page = uri.queryParameters['page']?.trim() ?? '';
+      return q.isEmpty && (page.isEmpty || page == '1');
+    }
+    return false;
+  }
 
   /// 视频详情缓存，避免高频切片重复解析
   final Map<String, VideoDetail> _detailCache = <String, VideoDetail>{};
@@ -251,6 +292,30 @@ class Hanime1Source implements VideoSource {
   /// context so playback can show the user's selected playlist.
   final Map<String, Hanime1PlaylistPage> _playlistCache =
       <String, Hanime1PlaylistPage>{};
+  final Map<String, DateTime> _playlistCacheExpires = <String, DateTime>{};
+  final Map<String, Future<Hanime1PlaylistPage?>> _playlistInFlight =
+      <String, Future<Hanime1PlaylistPage?>>{};
+  final Map<String, ({Hanime1SubscriptionData value, DateTime expires})>
+  _subCache = <String, ({Hanime1SubscriptionData value, DateTime expires})>{};
+  final Map<String, Future<Hanime1SubscriptionData>> _subInFlight =
+      <String, Future<Hanime1SubscriptionData>>{};
+  final Map<String, ({Hanime1UserProfile value, DateTime expires})>
+  _profileCache = <String, ({Hanime1UserProfile value, DateTime expires})>{};
+  final Map<String, ({Hanime1UserTabPage value, DateTime expires})>
+  _userTabCache = <String, ({Hanime1UserTabPage value, DateTime expires})>{};
+  final Map<String, Future<Hanime1UserTabPage>> _userTabInFlight =
+      <String, Future<Hanime1UserTabPage>>{};
+
+  static const Duration _accountCacheTtl = Duration(seconds: 45);
+
+  /// 账户切换/退出时清理订阅、我的页与清单缓存，防止串号或旧数据残留。
+  void clearAccountCaches() {
+    _subCache.clear();
+    _profileCache.clear();
+    _userTabCache.clear();
+    _playlistCache.clear();
+    _playlistCacheExpires.clear();
+  }
 
   /// 取播放页附加元数据。返回 null 表示该视频尚未解析过详情。
   Hanime1VideoExtra? getExtra(String videoId) => _extraCache[videoId];
@@ -900,9 +965,39 @@ class Hanime1Source implements VideoSource {
     String playlistId, {
     int page = 1,
     String sort = 'latest',
+    bool forceRefresh = false,
   }) async {
     final id = playlistId.trim();
     if (id.isEmpty) return null;
+    final now = DateTime.now();
+    if (page == 1 && !forceRefresh) {
+      final cached = _playlistCache[id];
+      final exp = _playlistCacheExpires[id];
+      if (cached != null &&
+          cached.sort == sort &&
+          exp != null &&
+          exp.isAfter(now)) {
+        return cached;
+      }
+    }
+    final key = '$id|$sort|$page';
+    final existing = _playlistInFlight[key];
+    if (existing != null) return existing;
+
+    final future = _fetchPlaylistCore(id, page: page, sort: sort);
+    _playlistInFlight[key] = future;
+    return future.whenComplete(() {
+      if (identical(_playlistInFlight[key], future)) {
+        _playlistInFlight.remove(key);
+      }
+    });
+  }
+
+  Future<Hanime1PlaylistPage?> _fetchPlaylistCore(
+    String id, {
+    required int page,
+    required String sort,
+  }) async {
     try {
       final uri = Uri.parse('$baseUrl/playlist').replace(
         queryParameters: {
@@ -911,16 +1006,27 @@ class Hanime1Source implements VideoSource {
           if (page > 1) 'page': '$page',
         },
       );
-      final response = await _dio.get<String>(
-        uri.toString(),
-        options: Options(headers: _buildHeaders()),
-      );
-      if (response.statusCode != 200) return null;
-      final parsed = _parsePlaylistPage(
-        response.data ?? '',
-        id,
-        page: page,
-        sort: sort,
+      final auth = Hanime1AuthService.maybeTo;
+      final String html;
+      if (auth != null &&
+          auth.usesBrowserSession &&
+          auth.userId.value.isNotEmpty) {
+        final accountPage = await _getOwnAccountPage(
+          uri.toString(),
+          auth.userId.value,
+        );
+        if (accountPage.status != 200 || accountPage.html.isEmpty) return null;
+        html = accountPage.html;
+      } else {
+        final response = await _dio.get<String>(
+          uri.toString(),
+          options: Options(headers: _buildHeaders()),
+        );
+        if (response.statusCode != 200) return null;
+        html = response.data ?? '';
+      }
+      final parsed = await Isolate.run(
+        () => _parsePlaylistPage(html, id, page: page, sort: sort),
       );
       final previous = _playlistCache[id];
       if (page == 1 || previous == null || previous.sort != parsed.sort) {
@@ -945,6 +1051,7 @@ class Hanime1Source implements VideoSource {
           totalPages: parsed.totalPages,
         );
       }
+      _playlistCacheExpires[id] = DateTime.now().add(_accountCacheTtl);
       return parsed;
     } catch (e, stack) {
       AppLogger.e('Hanime1Source', '抓取官网播放清单失败: $e', e, stack);
@@ -952,7 +1059,7 @@ class Hanime1Source implements VideoSource {
     }
   }
 
-  Hanime1PlaylistPage _parsePlaylistPage(
+  static Hanime1PlaylistPage _parsePlaylistPage(
     String html,
     String id, {
     required int page,
@@ -1004,7 +1111,12 @@ class Hanime1Source implements VideoSource {
     );
   }
 
-  /// 评论缓存（videoId -> 一级评论）。
+  static const int _maxDetailCacheEntries = 64;
+  static const int _maxCommentCacheEntries = 32;
+  final Map<String, Future<List<Hanime1Comment>>> _commentInFlight =
+      <String, Future<List<Hanime1Comment>>>{};
+  final Map<String, Future<List<Hanime1Comment>>> _replyInFlight =
+      <String, Future<List<Hanime1Comment>>>{};
   ///
   /// 播放页的「評論」Tab 每次切回来都会重新挂载评论组件，
   /// 没有缓存的话每次切换都要重下 ~90KB 的评论 HTML，体感很卡。
@@ -1039,21 +1151,14 @@ class Hanime1Source implements VideoSource {
     dio.interceptors.add(
       InterceptorsWrapper(
         onResponse: (response, handler) {
-          final requestHasLoginCookie = response.requestOptions.headers.entries
-              .any(
-                (entry) =>
-                    entry.key.toLowerCase() == 'cookie' &&
-                    entry.value is String &&
-                    (entry.value as String).isNotEmpty,
-              );
-          if (requestHasLoginCookie) {
-            try {
-              Hanime1AuthService.to.updateSessionCookies(
-                response.headers['set-cookie'],
-              );
-            } catch (e) {
-              AppLogger.w('Hanime1Auth', '同步官网会话 Cookie 失败: $e');
-            }
+          final requestCookie = response.requestOptions.headers['cookie'];
+          if (requestCookie is String && requestCookie.isNotEmpty &&
+              response.statusCode == 200 &&
+              response.realUri.host == 'hanime1.me' &&
+              response.realUri.path != '/login' && response.realUri.path != '/login/') {
+            Hanime1AuthService.maybeTo?.updateSessionCookies(
+              response.headers['set-cookie'], requestCookie: requestCookie,
+            );
           }
           handler.next(response);
         },
@@ -1139,62 +1244,132 @@ class Hanime1Source implements VideoSource {
   Future<List<String>> fetchTags() async => fetchHotKeywords();
 
   /// 抓取并解析移动端首页完整结构化数据（包含 Hero Banner、分类胶囊和 12 大板块）
-  Future<Hanime1HomeData?> fetchHomeStructured() async {
+  Future<Hanime1HomeData?> fetchHomeStructured({
+    bool forceRefresh = false,
+    void Function(Hanime1HomeData fresh)? onRevalidated,
+  }) async {
     try {
       AppLogger.i('Hanime1Source', '拉取首页结构化数据: $baseUrl/');
-      final resp = await _dio.get<String>(
+      final html = await _publicHtmlCache.swrGet(
         '$baseUrl/',
-        options: Options(headers: _buildHeaders()),
+        () async {
+          final resp = await _dio.get<String>(
+            '$baseUrl/',
+            options: Options(headers: _buildHeaders()),
+          );
+          final freshHtml = resp.data ?? '';
+          Hanime1AuthService.maybeTo?.tryBackfillUidFromHtml(freshHtml);
+          return freshHtml;
+        },
+        forceRefresh: forceRefresh,
+        persistToDisk: true,
+        onRevalidated: onRevalidated == null
+            ? null
+            : (freshHtml) async {
+                final fresh = await _runParseHomeStructuredHtml(freshHtml);
+                if (fresh.sections.isNotEmpty || fresh.hero != null) {
+                  onRevalidated(fresh);
+                }
+              },
       );
+      if (html.isEmpty) return null;
+      return await _runParseHomeStructuredHtml(html);
+    } catch (e, stack) {
+      AppLogger.e('Hanime1Source', '拉取首页结构化数据异常: $e', e, stack);
+      return null;
+    }
+  }
 
-      final html = resp.data ?? '';
-      final doc = await Isolate.run(() => html_parser.parse(html));
+  static Future<Hanime1HomeData> _runParseHomeStructuredHtml(String html) =>
+      Isolate.run(() => _parseHomeStructuredHtml(html));
 
-      // 1. 分类胶囊标签
-      final genreTabs = <String>[];
-      final genreValues = <String, String>{};
-      // Each official category is its own wrapper, with one link inside.
-      // Use the link's query value because the visible label may use different
-      // characters (e.g. 里番 -> 裏番, 泡面番 -> 泡麵番).
-      for (final a in doc.querySelectorAll('.home-genre-tabs-wrapper a')) {
-        final label = a.text.trim();
-        final uri = Uri.tryParse(a.attributes['href'] ?? '');
-        final genre = uri?.queryParameters['genre']?.trim() ?? '';
-        if (label.isEmpty ||
-            genre.isEmpty ||
-            (uri!.hasAuthority && uri.host != Uri.parse(baseUrl).host) ||
-            genreValues.containsKey(label)) {
-          continue;
+  static Future<Hanime1SubscriptionData> _runParseSubscriptionsHtml(
+    String html,
+    int page,
+    String? query,
+  ) => Isolate.run(() => _parseSubscriptionsHtml(html, page, query));
+
+  static Future<List<VideoItem>> _runParseVideoCards(String html) =>
+      Isolate.run(() => _parseVideoCards(html));
+
+  static Future<VideoPage> _runParseSearchPageHtml(
+    String html,
+    int page,
+    bool artistDirectory,
+  ) => Isolate.run(() => _parseSearchPageHtml(html, page, artistDirectory));
+
+  static Future<List<Hanime1Comment>> _runParseCommentList(String fragment) =>
+      Isolate.run(() => _parseCommentList(fragment));
+
+  static Future<Hanime1UserProfile> _runParseUserProfileHtml(
+    String html,
+    String id,
+  ) => Isolate.run(() => _parseUserProfileHtml(html, id));
+
+  static Future<Hanime1UserTabPage> _runParseUserTabPageHtml(
+    String html,
+    int page,
+    String sort,
+  ) => Isolate.run(() => _parseUserTabPageHtml(html, page, sort));
+
+  static Hanime1HomeData _parseHomeStructuredHtml(String html) {
+    final doc = html_parser.parse(html);
+
+    // 1. 分类胶囊标签
+    final genreTabs = <String>[];
+    final genreValues = <String, String>{};
+    final baseHost = Uri.parse(baseUrl).host;
+    for (final a in doc.querySelectorAll('.home-genre-tabs-wrapper a')) {
+      final label = a.text.trim();
+      final uri = Uri.tryParse(a.attributes['href'] ?? '');
+      final genre = uri?.queryParameters['genre']?.trim() ?? '';
+      if (label.isEmpty ||
+          genre.isEmpty ||
+          (uri!.hasAuthority && uri.host != baseHost) ||
+          genreValues.containsKey(label)) {
+        continue;
+      }
+      genreTabs.add(label);
+      genreValues[label] = genre;
+    }
+
+    // 2. 移动端 Hero 焦点卡片
+    Hanime1HeroItem? hero;
+    dom.Element? heroContainer = doc.querySelector('div.hidden-md.hidden-lg');
+    if (heroContainer == null || !heroContainer.text.contains('播放')) {
+      heroContainer = doc.querySelector('#home-banner-wrapper');
+    }
+
+    if (heroContainer != null) {
+      final h1 = heroContainer.querySelector('h1')?.text.trim() ?? '';
+      final h4 = heroContainer.querySelector('h4')?.text.trim() ?? '';
+      final tags = <String>[];
+      for (final s in heroContainer.querySelectorAll('span')) {
+        final t = s.text.trim();
+        if (t.isNotEmpty &&
+            !t.contains('•') &&
+            t.length < 15 &&
+            t != 'play_arrow' &&
+            t != 'info') {
+          tags.add(t);
         }
-        genreTabs.add(label);
-        genreValues[label] = genre;
       }
 
-      // 2. 移动端 Hero 焦点卡片
-      Hanime1HeroItem? hero;
-      dom.Element? heroContainer = doc.querySelector('div.hidden-md.hidden-lg');
-      if (heroContainer == null || !heroContainer.text.contains('播放')) {
-        heroContainer = doc.querySelector('#home-banner-wrapper');
+      String coverUrl = '';
+      String heroId = '';
+      for (final img in heroContainer.querySelectorAll('img')) {
+        final src = img.attributes['src'] ?? '';
+        if (src.contains('thumbnail')) {
+          coverUrl = src;
+          final m = RegExp(r'thumbnail/(\d+)').firstMatch(src);
+          if (m != null) heroId = m.group(1)!;
+          break;
+        }
       }
 
-      if (heroContainer != null) {
-        final h1 = heroContainer.querySelector('h1')?.text.trim() ?? '';
-        final h4 = heroContainer.querySelector('h4')?.text.trim() ?? '';
-        final tags = <String>[];
-        for (final s in heroContainer.querySelectorAll('span')) {
-          final t = s.text.trim();
-          if (t.isNotEmpty &&
-              !t.contains('•') &&
-              t.length < 15 &&
-              t != 'play_arrow' &&
-              t != 'info') {
-            tags.add(t);
-          }
-        }
-
-        String coverUrl = '';
-        String heroId = '';
-        for (final img in heroContainer.querySelectorAll('img')) {
+      // 如果在当前容器内未找到图片，从前置同级元素寻找
+      if (coverUrl.isEmpty && heroContainer.parent != null) {
+        for (final img in heroContainer.parent!.querySelectorAll('img')) {
           final src = img.attributes['src'] ?? '';
           if (src.contains('thumbnail')) {
             coverUrl = src;
@@ -1203,93 +1378,75 @@ class Hanime1Source implements VideoSource {
             break;
           }
         }
-
-        // 如果在当前容器内未找到图片，从前置同级元素寻找
-        if (coverUrl.isEmpty && heroContainer.parent != null) {
-          for (final img in heroContainer.parent!.querySelectorAll('img')) {
-            final src = img.attributes['src'] ?? '';
-            if (src.contains('thumbnail')) {
-              coverUrl = src;
-              final m = RegExp(r'thumbnail/(\d+)').firstMatch(src);
-              if (m != null) heroId = m.group(1)!;
-              break;
-            }
-          }
-        }
-
-        if (h1.isNotEmpty && heroId.isNotEmpty) {
-          hero = Hanime1HeroItem(
-            id: heroId,
-            title: h1,
-            subtitle: h4,
-            tags: tags,
-            coverUrl: coverUrl,
-            watchUrl: '$baseUrl/watch?v=$heroId',
-          );
-        }
       }
 
-      // 3. 首页多板块 (Section Rows)
-      final sections = <Hanime1Section>[];
-      final headerElements = doc.querySelectorAll('a.horizontal-row-title');
-
-      for (final a in headerElements) {
-        var secTitle = a.querySelector('h3')?.text.trim() ?? a.text.trim();
-        // 清理类似 "最新上市查看更多arrow_forward_ios" 尾缀
-        secTitle = secTitle
-            .replaceAll('查看更多', '')
-            .replaceAll('arrow_forward_ios', '')
-            .trim();
-        final href = a.attributes['href'] ?? '';
-
-        // 寻找跟随此标题的视频卡片容器
-        dom.Element? rowWrap;
-        dom.Element? next = a.nextElementSibling;
-        while (next != null) {
-          if (next.classes.any(
-                (c) =>
-                    c.contains('home-rows-videos-wrapper') ||
-                    c.contains('row') ||
-                    c.contains('horizontal-row'),
-              ) ||
-              next.querySelector('.video-item-container') != null) {
-            rowWrap = next;
-            break;
-          }
-          next = next.nextElementSibling;
-        }
-
-        rowWrap ??= a.parent?.querySelector(
-          '.home-rows-videos-wrapper, .horizontal-row',
+      if (h1.isNotEmpty && heroId.isNotEmpty) {
+        hero = Hanime1HeroItem(
+          id: heroId,
+          title: h1,
+          subtitle: h4,
+          tags: tags,
+          coverUrl: coverUrl,
+          watchUrl: '$baseUrl/watch?v=$heroId',
         );
+      }
+    }
 
-        final items = <VideoItem>[];
-        if (rowWrap != null) {
-          for (final cardEl in rowWrap.querySelectorAll(
-            '.video-item-container',
-          )) {
-            final item = _parseSingleCard(cardEl);
-            if (item != null) items.add(item);
-          }
+    // 3. 首页多板块 (Section Rows)
+    final sections = <Hanime1Section>[];
+    final headerElements = doc.querySelectorAll('a.horizontal-row-title');
+
+    for (final a in headerElements) {
+      var secTitle = a.querySelector('h3')?.text.trim() ?? a.text.trim();
+      secTitle = secTitle
+          .replaceAll('查看更多', '')
+          .replaceAll('arrow_forward_ios', '')
+          .trim();
+      final href = a.attributes['href'] ?? '';
+
+      dom.Element? rowWrap;
+      dom.Element? next = a.nextElementSibling;
+      while (next != null) {
+        if (next.classes.any(
+              (c) =>
+                  c.contains('home-rows-videos-wrapper') ||
+                  c.contains('row') ||
+                  c.contains('horizontal-row'),
+            ) ||
+            next.querySelector('.video-item-container') != null) {
+          rowWrap = next;
+          break;
         }
+        next = next.nextElementSibling;
+      }
 
-        if (secTitle.isNotEmpty && items.isNotEmpty) {
-          sections.add(
-            Hanime1Section(title: secTitle, morePath: href, items: items),
-          );
+      rowWrap ??= a.parent?.querySelector(
+        '.home-rows-videos-wrapper, .horizontal-row',
+      );
+
+      final items = <VideoItem>[];
+      if (rowWrap != null) {
+        for (final cardEl in rowWrap.querySelectorAll(
+          '.video-item-container',
+        )) {
+          final item = _parseSingleCard(cardEl);
+          if (item != null) items.add(item);
         }
       }
 
-      return Hanime1HomeData(
-        genreTabs: genreTabs,
-        genreValues: genreValues,
-        hero: hero,
-        sections: sections,
-      );
-    } catch (e, stack) {
-      AppLogger.e('Hanime1Source', '拉取首页结构化数据异常: $e', e, stack);
-      return null;
+      if (secTitle.isNotEmpty && items.isNotEmpty) {
+        sections.add(
+          Hanime1Section(title: secTitle, morePath: href, items: items),
+        );
+      }
     }
+
+    return Hanime1HomeData(
+      genreTabs: genreTabs,
+      genreValues: genreValues,
+      hero: hero,
+      sections: sections,
+    );
   }
 
   /// 抓取并解析订阅页结构化数据（创作者圆圈 + 筛选器 + 视频列表）
@@ -1302,145 +1459,177 @@ class Hanime1Source implements VideoSource {
     String duration = '',
     List<String> tags = const <String>[],
     bool broad = false,
+    bool forceRefresh = false,
   }) async {
-    try {
-      var url = '$baseUrl/subscriptions';
-      final params = <String>[];
-      if (query != null && query.isNotEmpty) {
-        params.add('query=${Uri.encodeComponent(query)}');
+    var url = '$baseUrl/subscriptions';
+    final params = <String>[];
+    if (query != null && query.isNotEmpty) {
+      params.add('query=${Uri.encodeComponent(query)}');
+    }
+    if (genre.isNotEmpty) params.add('genre=${Uri.encodeComponent(genre)}');
+    if (sort.isNotEmpty) params.add('sort=${Uri.encodeComponent(sort)}');
+    if (date.isNotEmpty) params.add('date=${Uri.encodeComponent(date)}');
+    if (duration.isNotEmpty) {
+      params.add('duration=${Uri.encodeComponent(duration)}');
+    }
+    for (final tag in tags) {
+      if (tag.isNotEmpty) {
+        params.add('tags%5B%5D=${Uri.encodeComponent(tag)}');
       }
-      if (genre.isNotEmpty) params.add('genre=${Uri.encodeComponent(genre)}');
-      if (sort.isNotEmpty) params.add('sort=${Uri.encodeComponent(sort)}');
-      if (date.isNotEmpty) params.add('date=${Uri.encodeComponent(date)}');
-      if (duration.isNotEmpty) {
-        params.add('duration=${Uri.encodeComponent(duration)}');
+    }
+    if (broad && tags.isNotEmpty) params.add('broad=on');
+    if (page > 1) {
+      params.add('page=$page');
+    }
+    if (params.isNotEmpty) {
+      url += '?${params.join('&')}';
+    }
+
+    final auth = Hanime1AuthService.maybeTo;
+    final uid = auth?.userId.value ?? '';
+    final cacheKey = '$uid|$url';
+    final now = DateTime.now();
+    if (!forceRefresh) {
+      final cached = _subCache[cacheKey];
+      if (cached != null && cached.expires.isAfter(now)) {
+        return cached.value;
       }
-      for (final tag in tags) {
-        if (tag.isNotEmpty) {
-          params.add('tags%5B%5D=${Uri.encodeComponent(tag)}');
+    }
+    final existing = _subInFlight[cacheKey];
+    if (existing != null) return existing;
+
+    final future = () async {
+      try {
+        final response = await _getOwnAccountPage(url, uid);
+        if (response.status != 200 ||
+            (response.path != '/subscriptions' &&
+                response.path != '/subscriptions/') ||
+            response.html.isEmpty) {
+          throw StateError('订阅页响应无效（HTTP ${response.status}）');
         }
+
+        auth?.tryBackfillUidFromHtml(response.html);
+        final data = await _runParseSubscriptionsHtml(
+          response.html,
+          page,
+          query,
+        );
+        _subCache[cacheKey] = (
+          value: data,
+          expires: DateTime.now().add(_accountCacheTtl),
+        );
+        AppLogger.i(
+          'Hanime1Source',
+          '订阅页第 $page 页：创作者 ${data.creators.length - 1}，视频 ${data.items.length}',
+        );
+        return data;
+      } catch (e, stack) {
+        AppLogger.e('Hanime1Source', '拉取订阅页数据异常', e, stack);
+        rethrow;
       }
-      if (broad && tags.isNotEmpty) params.add('broad=on');
-      if (page > 1) {
-        params.add('page=$page');
+    }();
+    _subInFlight[cacheKey] = future;
+    return future.whenComplete(() {
+      if (identical(_subInFlight[cacheKey], future)) {
+        _subInFlight.remove(cacheKey);
       }
-      if (params.isNotEmpty) {
-        url += '?${params.join('&')}';
+    });
+  }
+
+  static Hanime1SubscriptionData _parseSubscriptionsHtml(
+    String html,
+    int page,
+    String? query,
+  ) {
+    final doc = html_parser.parse(html);
+    final creators = <Hanime1Creator>[
+      Hanime1Creator(
+        name: '全部',
+        queryPath: '',
+        isSelected: query == null || query.isEmpty,
+      ),
+    ];
+
+    final seenCreator = <String>{};
+    for (final card in doc.querySelectorAll(
+      '.subscriptions-artist-card, .home-artist-card',
+    )) {
+      final name =
+          card.querySelector('.search-artist-title')?.text.trim() ?? '';
+      if (name.isEmpty || name == '全部' || !seenCreator.add(name)) continue;
+
+      String? avatar;
+      for (final img in card.querySelectorAll('img')) {
+        final src = img.attributes['src'] ?? img.attributes['data-src'] ?? '';
+        if (src.isEmpty || src.contains('card_artist_background')) continue;
+        avatar = src;
       }
 
-      AppLogger.i('Hanime1Source', '拉取订阅内容: $url');
-      final resp = await _dio.get<String>(
-        url,
-        options: Options(headers: _buildHeaders()),
-      );
-
-      final html = resp.data ?? '';
-      final doc = html_parser.parse(html);
-
-      // 1. 创作者圆形头像列表
-      //
-      // ⚠️ 创作者圆圈**根本没有 `<a>` 标签** —— 它是纯 div 卡片。早期实现用
-      // `a[href*="/search?query="]` 去抓，命中的其实是**每张视频卡片里的作者链接**，
-      // 于是圆圈列表退化成「作者名去重列表」、并且全都没有头像
-      // （真机实测：只有图标和文字，见 .perf/t_sub.png）。
-      //
-      // 官网真实结构：
-      //   .subscriptions-artist-card                        ← 一个圆圈
-      //     .card-mobile-panel.inner > div
-      //       <img src="…/card_artist_background.jpg">      ← 底层默认背景图
-      //       <img src="https://c.fantia.jp/…/thumb_webp…"> ← 上层真实头像
-      //     .card-mobile-title.search-artist-title          ← 创作者名
-      // 页面上的「全部」是另一个独立元素：`a[href="/subscribe/artist"]`。
-      final creators = <Hanime1Creator>[];
       creators.add(
         Hanime1Creator(
-          name: '全部',
-          queryPath: '',
-          isSelected: query == null || query.isEmpty,
+          name: name,
+          queryPath: '/search?query=${Uri.encodeComponent(name)}',
+          avatarUrl: avatar,
+          isSelected: query == name,
         ),
       );
-
-      final seenCreator = <String>{};
-      for (final card in doc.querySelectorAll(
-        '.subscriptions-artist-card, .home-artist-card',
-      )) {
-        final name =
-            card.querySelector('.search-artist-title')?.text.trim() ?? '';
-        if (name.isEmpty || name == '全部' || !seenCreator.add(name)) continue;
-
-        // 头像有两张 img：第一张是默认背景图，第二张才是真头像
-        // —— 取最后一张非默认图（顺序敏感，官网把真头像放在后面）。
-        String? avatar;
-        for (final img in card.querySelectorAll('img')) {
-          final src = img.attributes['src'] ?? img.attributes['data-src'] ?? '';
-          if (src.isEmpty || src.contains('card_artist_background')) continue;
-          avatar = src;
-        }
-
-        creators.add(
-          Hanime1Creator(
-            name: name,
-            queryPath: '/search?query=${Uri.encodeComponent(name)}',
-            avatarUrl: avatar,
-            isSelected: query == name,
-          ),
-        );
-      }
-
-      // 2. 筛选器
-      //
-      // 官网 `.home-genre-tabs-wrapper` 一共 5 个：全部類型 / 標籤 / 排序方式 /
-      // 發佈日期 / 時長（后面还有一个 `search-type-button`「訂閱的作者」）。
-      // 早期只列了前 4 个，少一个「時長」。
-      final filters = <String>['全部類型', '標籤', '排序方式', '發佈日期', '時長'];
-
-      // 3. 订阅视频列表
-      final items = <VideoItem>[];
-      for (final cardEl in doc.querySelectorAll('.video-item-container')) {
-        final item = _parseSingleCard(cardEl);
-        if (item != null) items.add(item);
-      }
-
-      final hasNext = _checkHasNextPage(html, page);
-      final totalPages = _extractTotalPagesFromDocument(doc, page, hasNext);
-
-      return Hanime1SubscriptionData(
-        creators: creators,
-        filters: filters,
-        items: items,
-        hasMore: hasNext,
-        page: page,
-        totalPages: totalPages,
-      );
-    } catch (e, stack) {
-      AppLogger.e('Hanime1Source', '拉取订阅页数据异常: $e', e, stack);
-      return const Hanime1SubscriptionData(
-        creators: [],
-        filters: [],
-        items: [],
-        hasMore: false,
-      );
     }
+
+    const filters = <String>['全部類型', '標籤', '排序方式', '發佈日期', '時長'];
+
+    final items = <VideoItem>[];
+    for (final cardEl in doc.querySelectorAll('.video-item-container')) {
+      final item = _parseSingleCard(cardEl);
+      if (item != null) items.add(item);
+    }
+
+    final hasNext = _checkHasNextPage(html, page, document: doc);
+    final totalPages = _extractTotalPagesFromDocument(doc, page, hasNext);
+
+    return Hanime1SubscriptionData(
+      creators: creators,
+      filters: filters,
+      items: items,
+      hasMore: hasNext,
+      page: page,
+      totalPages: totalPages,
+    );
   }
 
   /// 抓取排行榜单或指定排序列表
-  Future<VideoPage> fetchRankingList(String sort, {int page = 1}) async {
+  Future<VideoPage> fetchRankingList(
+    String sort, {
+    int page = 1,
+    bool forceRefresh = false,
+    void Function(VideoPage fresh)? onRevalidated,
+  }) async {
     final encodedSort = Uri.encodeComponent(sort);
     final url =
         '$baseUrl/search?sort=$encodedSort${page > 1 ? "&page=$page" : ""}';
-    return _fetchSearchUrl(url, page);
+    return _fetchSearchUrl(
+      url,
+      page,
+      forceRefresh: forceRefresh,
+      onRevalidated: onRevalidated,
+    );
   }
 
   @override
   Future<VideoPage> fetchPage({required int page, int pageSize = 12}) async {
     if (page <= 1) {
       try {
-        final resp = await _dio.get<String>(
+        final html = await _publicHtmlCache.swrGet(
           '$baseUrl/',
-          options: Options(headers: _buildHeaders()),
+          () async {
+            final resp = await _dio.get<String>(
+              '$baseUrl/',
+              options: Options(headers: _buildHeaders()),
+            );
+            return resp.data ?? '';
+          },
+          persistToDisk: true,
         );
-        final html = resp.data ?? '';
-        final items = _parseVideoCards(html);
+        final items = await _runParseVideoCards(html);
         return VideoPage(
           items: items,
           page: 1,
@@ -1470,7 +1659,11 @@ class Hanime1Source implements VideoSource {
       if (path.startsWith('/user_')) {
         String uid = '';
         try {
-          uid = Hanime1AuthService.to.userId.value;
+          final auth = Hanime1AuthService.to;
+          uid = auth.userId.value;
+          if (uid.isEmpty && auth.isLoggedIn.value) {
+            uid = await auth.ensureUserId();
+          }
         } catch (e) {
           // 降级为 uid 为空（未登录路径）。这是设计内的回退，但静默会让
           // 「用户区列表少了内容」无从排查，故留一条 W。控制流不变。
@@ -1523,12 +1716,49 @@ class Hanime1Source implements VideoSource {
     String url,
     int page, {
     bool artistDirectory = false,
+    bool forceRefresh = false,
+    void Function(VideoPage fresh)? onRevalidated,
   }) async {
+    if (!artistDirectory && _isPublicCacheableUrl(url)) {
+      try {
+        final html = await _publicHtmlCache.swrGet(
+          url,
+          () async {
+            AppLogger.i('Hanime1Source', '拉取公开列表: $url');
+            final resp = await _dio.get<String>(
+              url,
+              options: Options(headers: _buildHeaders()),
+            );
+            return resp.data ?? '';
+          },
+          forceRefresh: forceRefresh,
+          persistToDisk: true,
+          onRevalidated: onRevalidated == null
+              ? null
+              : (freshHtml) async {
+                  final fresh = await _runParseSearchPageHtml(
+                    freshHtml,
+                    page,
+                    false,
+                  );
+                  if (fresh.items.isNotEmpty) {
+                    onRevalidated(fresh);
+                  }
+                },
+        );
+        if (html.isNotEmpty) {
+          return await _runParseSearchPageHtml(html, page, false);
+        }
+      } catch (e, stack) {
+        AppLogger.e('Hanime1Source', '拉取公开列表失败: $e', e, stack);
+      }
+    }
+
     final headers = _buildHeaders();
     // Partition by session so switching accounts cannot reuse another user's
     // results. This short-lived memory cache never stores authentication on disk.
     final key = '$url::$page::$artistDirectory::${headers['Cookie'] ?? ''}';
-    final cached = _searchPageCache[key];
+    final cached = forceRefresh ? null : _searchPageCache[key];
     if (cached != null && DateTime.now().isBefore(cached.expires)) {
       return cached.value;
     }
@@ -1568,24 +1798,31 @@ class Hanime1Source implements VideoSource {
       );
 
       final html = resp.data ?? '';
-      final doc = await Isolate.run(() => html_parser.parse(html));
-      final items = artistDirectory
-          ? _parseArtistDirectoryCards(html, document: doc)
-          : _parseVideoCards(html, document: doc);
-      final hasNext = _checkHasNextPage(html, page, document: doc);
-      final totalPages = _extractTotalPagesFromDocument(doc, page, hasNext);
-
-      return VideoPage(
-        items: items,
-        page: page,
-        hasMore: hasNext,
-        totalPages: totalPages,
-        totalItems: items.length,
-      );
+      return await _runParseSearchPageHtml(html, page, artistDirectory);
     } catch (e, stack) {
       AppLogger.e('Hanime1Source', '拉取 URL 失败: $e', e, stack);
       return const VideoPage.empty();
     }
+  }
+
+  static VideoPage _parseSearchPageHtml(
+    String html,
+    int page,
+    bool artistDirectory,
+  ) {
+    final doc = html_parser.parse(html);
+    final items = artistDirectory
+        ? _parseArtistDirectoryCards(html, document: doc)
+        : _parseVideoCards(html, document: doc);
+    final hasNext = _checkHasNextPage(html, page, document: doc);
+    final totalPages = _extractTotalPagesFromDocument(doc, page, hasNext);
+    return VideoPage(
+      items: items,
+      page: page,
+      hasMore: hasNext,
+      totalPages: totalPages,
+      totalItems: items.length,
+    );
   }
 
   @override
@@ -1650,7 +1887,7 @@ class Hanime1Source implements VideoSource {
 
   /// The official type=artist route is a studio directory. Its cards link to a
   /// normal video search for that studio, and share the same search pager.
-  List<VideoItem> _parseArtistDirectoryCards(
+  static List<VideoItem> _parseArtistDirectoryCards(
     String html, {
     dom.Document? document,
   }) {
@@ -1719,7 +1956,8 @@ class Hanime1Source implements VideoSource {
       if (segments.isNotEmpty) id = segments.last;
     }
     final playlistId = uri?.queryParameters['list'];
-    final key = playlistId == null ? id : '$id::playlist:$playlistId';
+    final baseKey = playlistId == null ? id : '$id::playlist:$playlistId';
+    final key = '$baseKey::anon:false';
     final pending = _detailInFlight[key];
     if (pending != null) {
       AppLogger.i('Hanime1Source', '合并同一详情页请求: video=$id');
@@ -1749,11 +1987,33 @@ class Hanime1Source implements VideoSource {
   Future<VideoDetail?> fetchDetailAnonymous(
     String videoId, {
     bool forceRefresh = false,
-  }) => _fetchDetailInternal(
-    videoId,
-    forceRefresh: forceRefresh,
-    anonymous: true,
-  );
+  }) async {
+    final uri = Uri.tryParse(videoId);
+    var id = uri?.queryParameters['v'] ?? videoId;
+    if (id.startsWith('http')) {
+      final segments = Uri.tryParse(id)?.pathSegments ?? const <String>[];
+      if (segments.isNotEmpty) id = segments.last;
+    }
+    final playlistId = uri?.queryParameters['list'];
+    final baseKey = playlistId == null ? id : '$id::playlist:$playlistId';
+    final key = '$baseKey::anon:true';
+    final pending = _detailInFlight[key];
+    if (pending != null) return pending;
+
+    final request = _fetchDetailInternal(
+      videoId,
+      forceRefresh: forceRefresh,
+      anonymous: true,
+    );
+    _detailInFlight[key] = request;
+    try {
+      return await request;
+    } finally {
+      if (identical(_detailInFlight[key], request)) {
+        _detailInFlight.remove(key);
+      }
+    }
+  }
 
   /// 上报「用户主动打开了这个视频」—— **唯一**会在官网留下观看记录的入口。
   ///
@@ -2088,6 +2348,10 @@ class Hanime1Source implements VideoSource {
       final captionText =
           doc.querySelector('.video-caption-text')?.text.trim() ?? '';
 
+      if (!_extraCache.containsKey(vid) &&
+          _extraCache.length >= _maxDetailCacheEntries) {
+        _extraCache.remove(_extraCache.keys.first);
+      }
       _extraCache[vid] = Hanime1VideoExtra(
         viewsText: viewsText,
         releaseDate: releaseDate,
@@ -2145,6 +2409,12 @@ class Hanime1Source implements VideoSource {
         _relatedHtmlCache.remove(_relatedHtmlCache.keys.first);
       }
 
+      if (!_detailCache.containsKey(vid) &&
+          _detailCache.length >= _maxDetailCacheEntries) {
+        final oldest = _detailCache.keys.first;
+        _detailCache.remove(oldest);
+        _detailCacheTime.remove(oldest);
+      }
       _detailCache[vid] = detail;
       _detailCacheTime[vid] = DateTime.now();
 
@@ -2189,6 +2459,22 @@ class Hanime1Source implements VideoSource {
   ///
   /// [forceRefresh] 为 false 时命中 [_commentCache] 直接返回，
   /// 避免反复切 Tab 时重复下载。
+  void _putCommentCache(String videoId, List<Hanime1Comment> value) {
+    if (!_commentCache.containsKey(videoId) &&
+        _commentCache.length >= _maxCommentCacheEntries) {
+      _commentCache.remove(_commentCache.keys.first);
+    }
+    _commentCache[videoId] = value;
+  }
+
+  void _putReplyCache(String commentId, List<Hanime1Comment> value) {
+    if (!_replyCache.containsKey(commentId) &&
+        _replyCache.length >= _maxCommentCacheEntries) {
+      _replyCache.remove(_replyCache.keys.first);
+    }
+    _replyCache[commentId] = value;
+  }
+
   Future<List<Hanime1Comment>> fetchComments(
     String videoId, {
     String type = 'video',
@@ -2197,38 +2483,53 @@ class Hanime1Source implements VideoSource {
     if (!forceRefresh && _commentCache.containsKey(videoId)) {
       return _commentCache[videoId]!;
     }
+    final inFlightKey = '$type:$videoId';
+    if (!forceRefresh) {
+      final pending = _commentInFlight[inFlightKey];
+      if (pending != null) return pending;
+    }
 
-    try {
-      AppLogger.i('Hanime1Source', '拉取评论: $videoId');
-      final resp = await _dio.get<dynamic>(
-        '$baseUrl/loadComment',
-        queryParameters: <String, String>{
-          'id': videoId,
-          'type': type,
-          'content': 'comment-section-wrapper',
-        },
-        options: Options(
-          headers: <String, String>{
-            ..._buildHeaders(),
-            'X-Requested-With': 'XMLHttpRequest',
+    final task = () async {
+      try {
+        AppLogger.i('Hanime1Source', '拉取评论: $videoId');
+        final resp = await _dio.get<dynamic>(
+          '$baseUrl/loadComment',
+          queryParameters: <String, String>{
+            'id': videoId,
+            'type': type,
+            'content': 'comment-section-wrapper',
           },
-        ),
-      );
+          options: Options(
+            headers: <String, String>{
+              ..._buildHeaders(),
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+          ),
+        );
 
-      final raw = resp.data;
-      final fragment = _ajaxFragment(raw, 'comments');
-      if (fragment == null) return const <Hanime1Comment>[];
-      if (fragment.trim().isEmpty) {
-        _commentCache[videoId] = const <Hanime1Comment>[];
+        final raw = resp.data;
+        final fragment = _ajaxFragment(raw, 'comments');
+        if (fragment == null) return const <Hanime1Comment>[];
+        if (fragment.trim().isEmpty) {
+          _putCommentCache(videoId, const <Hanime1Comment>[]);
+          return const <Hanime1Comment>[];
+        }
+
+        final list = await _runParseCommentList(fragment);
+        _putCommentCache(videoId, list);
+        return list;
+      } catch (e, stack) {
+        AppLogger.e('Hanime1Source', '拉取评论异常: $e', e, stack);
         return const <Hanime1Comment>[];
       }
-
-      final list = _parseCommentList(fragment);
-      _commentCache[videoId] = list;
-      return list;
-    } catch (e, stack) {
-      AppLogger.e('Hanime1Source', '拉取评论异常: $e', e, stack);
-      return const <Hanime1Comment>[];
+    }();
+    _commentInFlight[inFlightKey] = task;
+    try {
+      return await task;
+    } finally {
+      if (identical(_commentInFlight[inFlightKey], task)) {
+        _commentInFlight.remove(inFlightKey);
+      }
     }
   }
 
@@ -2243,48 +2544,50 @@ class Hanime1Source implements VideoSource {
     if (!forceRefresh && _replyCache.containsKey(commentId)) {
       return _replyCache[commentId]!;
     }
+    if (!forceRefresh) {
+      final pending = _replyInFlight[commentId];
+      if (pending != null) return pending;
+    }
 
-    try {
-      final resp = await _dio.get<dynamic>(
-        '$baseUrl/loadReplies',
-        queryParameters: <String, String>{'id': commentId},
-        options: Options(
-          headers: <String, String>{
-            ..._buildHeaders(),
-            'X-Requested-With': 'XMLHttpRequest',
-          },
-        ),
-      );
+    final task = () async {
+      try {
+        final resp = await _dio.get<dynamic>(
+          '$baseUrl/loadReplies',
+          queryParameters: <String, String>{'id': commentId},
+          options: Options(
+            headers: <String, String>{
+              ..._buildHeaders(),
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+          ),
+        );
 
-      final fragment = _ajaxFragment(resp.data, 'replies');
-      if (fragment == null) return const <Hanime1Comment>[];
-      if (fragment.trim().isEmpty) {
-        _replyCache[commentId] = const <Hanime1Comment>[];
+        final fragment = _ajaxFragment(resp.data, 'replies');
+        if (fragment == null) return const <Hanime1Comment>[];
+        if (fragment.trim().isEmpty) {
+          _putReplyCache(commentId, const <Hanime1Comment>[]);
+          return const <Hanime1Comment>[];
+        }
+
+        final list = await _runParseCommentList(fragment);
+        _putReplyCache(commentId, list);
+        return list;
+      } catch (e, stack) {
+        AppLogger.e('Hanime1Source', '拉取回复异常: $e', e, stack);
         return const <Hanime1Comment>[];
       }
-
-      final list = _parseCommentList(fragment);
-      _replyCache[commentId] = list;
-      return list;
-    } catch (e, stack) {
-      AppLogger.e('Hanime1Source', '拉取回复异常: $e', e, stack);
-      return const <Hanime1Comment>[];
+    }();
+    _replyInFlight[commentId] = task;
+    try {
+      return await task;
+    } finally {
+      if (identical(_replyInFlight[commentId], task)) {
+        _replyInFlight.remove(commentId);
+      }
     }
   }
 
-  /// 解析评论 HTML 片段。
-  ///
-  /// 关键点：一级评论与回复的 DOM 形状**不一样**，只有 `.report-btn-wrapper`
-  /// 是两者共有的锚点，所以以它为基准做「向前找头像、向后找点赞区」：
-  ///
-  /// | 位置 | 一级评论 | 回复（`#reply-start-N` 内） |
-  /// |---|---|---|
-  /// | 头像 `<a><img class="img-circle">` | `.report-btn-wrapper` 的**前一个兄弟** | `.report-btn-wrapper` 的**第一个子元素** |
-  /// | 点赞区 | 后一个兄弟 `#comment-like-form-wrapper` | 后一个兄弟 `<div>`（无 id） |
-  ///
-  /// 注意 `#comment-start` 这个 id 在官网被**重复使用**（每条一级评论都带），
-  /// 所以不能拿它当每条评论的边界。
-  List<Hanime1Comment> _parseCommentList(String fragment) {
+  static List<Hanime1Comment> _parseCommentList(String fragment) {
     if (fragment.trim().isEmpty) return const <Hanime1Comment>[];
 
     final doc = html_parser.parse(fragment);
@@ -2364,7 +2667,7 @@ class Hanime1Source implements VideoSource {
     return out;
   }
 
-  bool _checkHasNextPage(
+  static bool _checkHasNextPage(
     String html,
     int currentPage, {
     dom.Document? document,
@@ -2387,7 +2690,7 @@ class Hanime1Source implements VideoSource {
     return false;
   }
 
-  int _extractTotalPagesFromDocument(
+  static int _extractTotalPagesFromDocument(
     dom.Document doc,
     int currentPage,
     bool hasNext,
@@ -2426,83 +2729,146 @@ class Hanime1Source implements VideoSource {
   ///
   /// 实测（uid=100001）每行条数：12 / 12 / 12 / 4。
   /// 卡片结构与首页、搜索页**完全相同**，所以直接复用 [_parseSingleCard]。
-  Future<Hanime1UserProfile?> fetchUserProfile(String uid) async {
-    final id = uid.trim();
+  Future<Hanime1AccountPage> _getOwnAccountPage(String url, String uid) async {
+    final auth = Hanime1AuthService.maybeTo;
+    if (auth != null && auth.usesBrowserSession && auth.userId.value == uid) {
+      return auth.fetchBrowserAccountPage(Uri.parse(url));
+    }
+    final headers = _buildHeaders();
+    final response = await _dio.get<String>(url, options: Options(headers: headers));
+    final path = response.realUri.path;
+    if (path == '/login' || path == '/login/') {
+      await auth?.rejectSession(headers['Cookie'] ?? '');
+    }
+    return (status: response.statusCode, path: path, html: response.data ?? '');
+  }
+
+  final Map<String, Future<Hanime1UserProfile?>> _profileInFlight =
+      <String, Future<Hanime1UserProfile?>>{};
+
+  Future<Hanime1UserProfile?> fetchUserProfile(
+    String uid, {
+    bool forceRefresh = false,
+  }) async {
+    var id = uid.trim();
+    if (id.isEmpty) {
+      id = (await Hanime1AuthService.maybeTo?.ensureUserId() ?? '').trim();
+    }
     if (id.isEmpty) return null;
 
+    if (!forceRefresh) {
+      final cached = _profileCache[id];
+      if (cached != null && cached.expires.isAfter(DateTime.now())) {
+        return cached.value;
+      }
+    }
+
+    final existing = _profileInFlight[id];
+    if (existing != null) return existing;
+
+    final future = _fetchUserProfileCore(id);
+    _profileInFlight[id] = future;
+    return future.whenComplete(() {
+      if (identical(_profileInFlight[id], future)) {
+        _profileInFlight.remove(id);
+      }
+    });
+  }
+
+  Future<Hanime1UserProfile?> _fetchUserProfileCore(String id) async {
     try {
       final url = '$baseUrl/user/$id';
       AppLogger.i('Hanime1Source', '抓取用户「我的」页: $url');
 
-      final resp = await _dio.get<String>(
-        url,
-        options: Options(headers: _buildHeaders()),
-      );
+      final accountPage = await _getOwnAccountPage(url, id);
+      if (accountPage.path == '/login' || accountPage.path == '/login/') {
+        AppLogger.w('Hanime1Source', '抓取用户「我的」页被重定向到 /login，会话可能已失效');
+        return null;
+      }
+      if (accountPage.status != 200 || accountPage.html.isEmpty) {
+        AppLogger.w('Hanime1Source', '讀取「我的」頁：HTTP ${accountPage.status}');
+        return null;
+      }
 
-      final doc = html_parser.parse(resp.data ?? '');
-
-      final name =
-          doc.querySelector('.profile-display-name')?.text.trim() ?? '';
-      final avatar =
-          doc.querySelector('.profile-avatar-wrapper img')?.attributes['src'] ??
-          '';
-      final subId =
-          doc.querySelector('.profile-sub-stats-id')?.text.trim() ?? '';
-      final subLine =
-          doc.querySelector('.profile-sub-stats-new-line')?.text.trim() ?? '';
-
-      // UID 以页面里的 "@ 100001" 为准（URL 里的可能是别名）。
-      var realId = id;
-      final idMatch = RegExp(r'(\d+)').firstMatch(subId);
-      if (idMatch != null) realId = idMatch.group(1)!;
-
-      final rows = <Hanime1UserRow>[];
-      for (final titleEl in doc.querySelectorAll(
-        '.tab-index-rows-wrapper .horizontal-row-title',
-      )) {
-        final title = _userRowTitle(titleEl);
-        if (title.isEmpty) continue;
-
-        final rowEl = _homeRowAfter(titleEl);
-        final items = <VideoItem>[];
-        final seen = <String>{};
-        if (rowEl != null) {
-          for (final el in rowEl.querySelectorAll(
-            '.video-item-container, .horizontal-card',
-          )) {
-            final item = _parseSingleCard(el);
-            if (item != null && seen.add(item.id)) items.add(item);
-          }
-        }
-
-        rows.add(
-          Hanime1UserRow(
-            title: title,
-            path: _relativePath(titleEl.attributes['href'] ?? ''),
-            tabKey: _userRowKey(titleEl.attributes['href'] ?? ''),
-            items: items,
-          ),
+      final profile = await _runParseUserProfileHtml(accountPage.html, id);
+      final auth = Hanime1AuthService.maybeTo;
+      if (auth != null && auth.userId.value == id) {
+        auth.syncProfileIdentity(
+          uid: profile.userId,
+          displayName: profile.displayName,
         );
       }
+      _profileCache[id] = (
+        value: profile,
+        expires: DateTime.now().add(_accountCacheTtl),
+      );
 
       AppLogger.i(
         'Hanime1Source',
-        '用户页解析完成: name="$name" uid=$realId rows=${rows.length} '
-            '(${rows.map((r) => '${r.title}:${r.items.length}').join(', ')})',
+        '用户页解析完成: name="${profile.displayName}" uid=${profile.userId} '
+            'rows=${profile.rows.length} '
+            '(${profile.rows.map((r) => '${r.title}:${r.items.length}').join(', ')})',
       );
 
-      return Hanime1UserProfile(
-        displayName: name,
-        userId: realId,
-        avatarUrl: avatar,
-        subStatsIdText: subId,
-        subStatsLineText: subLine,
-        rows: rows,
-      );
+      return profile;
     } catch (e, stack) {
       AppLogger.e('Hanime1Source', '用户页抓取失败: $e', e, stack);
       return null;
     }
+  }
+
+  static Hanime1UserProfile _parseUserProfileHtml(String html, String id) {
+    final doc = html_parser.parse(html);
+
+    final name = doc.querySelector('.profile-display-name')?.text.trim() ?? '';
+    final avatar =
+        doc.querySelector('.profile-avatar-wrapper img')?.attributes['src'] ?? '';
+    final subId =
+        doc.querySelector('.profile-sub-stats-id')?.text.trim() ?? '';
+    final subLine =
+        doc.querySelector('.profile-sub-stats-new-line')?.text.trim() ?? '';
+
+    var realId = id;
+    final idMatch = RegExp(r'(\d+)').firstMatch(subId);
+    if (idMatch != null) realId = idMatch.group(1)!;
+
+    final rows = <Hanime1UserRow>[];
+    for (final titleEl in doc.querySelectorAll(
+      '.tab-index-rows-wrapper .horizontal-row-title',
+    )) {
+      final title = _userRowTitle(titleEl);
+      if (title.isEmpty) continue;
+
+      final rowEl = _homeRowAfter(titleEl);
+      final items = <VideoItem>[];
+      final seen = <String>{};
+      if (rowEl != null) {
+        for (final el in rowEl.querySelectorAll(
+          '.video-item-container, .horizontal-card',
+        )) {
+          final item = _parseSingleCard(el);
+          if (item != null && seen.add(item.id)) items.add(item);
+        }
+      }
+
+      rows.add(
+        Hanime1UserRow(
+          title: title,
+          path: _relativePath(titleEl.attributes['href'] ?? ''),
+          tabKey: _userRowKey(titleEl.attributes['href'] ?? ''),
+          items: items,
+        ),
+      );
+    }
+
+    return Hanime1UserProfile(
+      displayName: name,
+      userId: realId,
+      avatarUrl: avatar,
+      subStatsIdText: subId,
+      subStatsLineText: subLine,
+      rows: rows,
+    );
   }
 
   /// 从 `a.horizontal-row-title > h3` 里取**纯**行标题。
@@ -2586,68 +2952,109 @@ class Hanime1Source implements VideoSource {
     String tabKey, {
     int page = 1,
     String sort = 'latest',
+    bool forceRefresh = false,
   }) async {
-    final id = uid.trim();
+    var id = uid.trim();
+    if (id.isEmpty) {
+      id = (await Hanime1AuthService.maybeTo?.ensureUserId() ?? '').trim();
+    }
     final key = tabKey.trim();
     if (id.isEmpty || key.isEmpty) return Hanime1UserTabPage.empty;
 
-    try {
-      final params = <String>['sort=$sort'];
-      if (page > 1) params.add('page=$page');
-      final url = '$baseUrl/user/$id/$key?${params.join('&')}';
-      AppLogger.i('Hanime1Source', '抓取用户分页: $url');
-
-      final resp = await _dio.get<String>(
-        url,
-        options: Options(headers: _buildHeaders()),
-      );
-      final html = resp.data ?? '';
-      final doc = html_parser.parse(html);
-
-      // 只在 `.specific-tab-view` 范围内取卡片 —— 页面顶部还有别的卡片区
-      // （侧栏推荐等），不限定范围会把无关视频混进来。
-      final scope =
-          doc.querySelector('.specific-tab-view') ??
-          doc.querySelector('.tab-content-container') ??
-          doc;
-
-      final items = <VideoItem>[];
-      final seen = <String>{};
-      for (final el in scope.querySelectorAll(
-        '.video-item-container, .horizontal-card',
-      )) {
-        final item = _parseSingleCard(el);
-        if (item != null && seen.add(item.id)) items.add(item);
+    final cacheKey = '$id|$key|$sort|$page';
+    if (!forceRefresh) {
+      final cached = _userTabCache[cacheKey];
+      if (cached != null && cached.expires.isAfter(DateTime.now())) {
+        return cached.value;
       }
-
-      // 官网分页器到最后一页时，`›` 会从 `<a rel="next">` 退化成 disabled 的
-      // `<span>`，所以「`a[rel="next"]` 是否存在」就是最准的 hasMore 判据。
-      final hasNext =
-          doc.querySelector('.user-items-pagination a[rel="next"]') != null;
-      final totalPages = _extractTotalPagesFromDocument(doc, page, hasNext);
-
-      AppLogger.i(
-        'Hanime1Source',
-        '用户分页解析完成: /user/$id/$key page=$page sort=$sort '
-            'items=${items.length} hasNext=$hasNext',
-      );
-
-      return Hanime1UserTabPage(
-        items: items,
-        page: page,
-        hasMore: hasNext,
-        sort: sort,
-        totalPages: totalPages,
-      );
-    } catch (e, stack) {
-      AppLogger.e(
-        'Hanime1Source',
-        '用户分页抓取失败 /user/$id/$key page=$page: $e',
-        e,
-        stack,
-      );
-      return Hanime1UserTabPage.empty;
     }
+    final existing = _userTabInFlight[cacheKey];
+    if (existing != null) return existing;
+
+    final future = () async {
+      try {
+        final params = <String>['sort=$sort'];
+        if (page > 1) params.add('page=$page');
+        final url = '$baseUrl/user/$id/$key?${params.join('&')}';
+        AppLogger.i('Hanime1Source', '抓取用户分页: $url');
+
+        final accountPage = await _getOwnAccountPage(url, id);
+        if (accountPage.path == '/login' ||
+            accountPage.path == '/login/' ||
+            accountPage.status != 200 ||
+            accountPage.html.isEmpty) {
+          return Hanime1UserTabPage.empty;
+        }
+        Hanime1AuthService.maybeTo?.tryBackfillUidFromHtml(accountPage.html);
+        final result = await _runParseUserTabPageHtml(
+          accountPage.html,
+          page,
+          sort,
+        );
+        _userTabCache[cacheKey] = (
+          value: result,
+          expires: DateTime.now().add(_accountCacheTtl),
+        );
+
+        AppLogger.i(
+          'Hanime1Source',
+          '用户分页解析完成: /user/$id/$key page=$page sort=$sort '
+              'items=${result.items.length} hasNext=${result.hasMore}',
+        );
+
+        return result;
+      } catch (e, stack) {
+        AppLogger.e(
+          'Hanime1Source',
+          '用户分页抓取失败 /user/$id/$key page=$page: $e',
+          e,
+          stack,
+        );
+        return Hanime1UserTabPage.empty;
+      }
+    }();
+    _userTabInFlight[cacheKey] = future;
+    return future.whenComplete(() {
+      if (identical(_userTabInFlight[cacheKey], future)) {
+        _userTabInFlight.remove(cacheKey);
+      }
+    });
+  }
+
+  static Hanime1UserTabPage _parseUserTabPageHtml(
+    String html,
+    int page,
+    String sort,
+  ) {
+    final doc = html_parser.parse(html);
+
+    // 只在 `.specific-tab-view` 范围内取卡片 —— 页面顶部还有别的卡片区
+    // （侧栏推荐等），不限定范围会把无关视频混进来。
+    final scope =
+        doc.querySelector('.specific-tab-view') ??
+        doc.querySelector('.tab-content-container') ??
+        doc;
+
+    final items = <VideoItem>[];
+    final seen = <String>{};
+    for (final el in scope.querySelectorAll(
+      '.video-item-container, .horizontal-card',
+    )) {
+      final item = _parseSingleCard(el);
+      if (item != null && seen.add(item.id)) items.add(item);
+    }
+
+    final hasNext =
+        doc.querySelector('.user-items-pagination a[rel="next"]') != null;
+    final totalPages = _extractTotalPagesFromDocument(doc, page, hasNext);
+
+    return Hanime1UserTabPage(
+      items: items,
+      page: page,
+      hasMore: hasNext,
+      sort: sort,
+      totalPages: totalPages,
+    );
   }
 
   /// 从直链文件名里推断清晰度标签（返回纯数字，如 `1080`）。
@@ -2774,7 +3181,10 @@ class Hanime1Source implements VideoSource {
     );
   }
 
-  List<VideoItem> _parseVideoCards(String html, {dom.Document? document}) {
+  static List<VideoItem> _parseVideoCards(
+    String html, {
+    dom.Document? document,
+  }) {
     final doc = document ?? html_parser.parse(html);
     final items = <VideoItem>[];
     final seen = <String>{};

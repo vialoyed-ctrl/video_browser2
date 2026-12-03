@@ -353,10 +353,11 @@ class _SearchViewState extends State<SearchView> {
                       ],
                     ),
 
-                    // 2. 官方 5 维筛选卡片（排序、选择分类、发布时间、播放量、视频长度）
-                    SliverToBoxAdapter(
-                      child: _buildOfficialFilterCard(context),
-                    ),
+                    // 2. 官方 5 维筛选卡片（TaiAV 暂不支持多维筛选，隐藏避免无效按钮）
+                    if (SourceRegistry.defaultSource.id != 'taiav')
+                      SliverToBoxAdapter(
+                        child: _buildOfficialFilterCard(context),
+                      ),
 
                     // 3. 作者专栏激活提示栏（若点击了搜索到的用户）
                     if (author != null)

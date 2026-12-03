@@ -521,6 +521,7 @@ const Map<String, Set<String>> _ownedUrlMarkers = <String, Set<String>>{
   'pornhub': <String>{'pornhub.com', 'pornhub.net'},
   // 91麻豆 主站与镜像站都跑同一套 MacCMS，用固定主站标记即可（镜像由用户自加）。
   'site91md': <String>{'91md.me'},
+  'taiav': <String>{'taiav.com', 'louloufans.net', 'snmovie.com'},
 };
 
 /// 内容源归属判断。
@@ -569,14 +570,27 @@ class SourceRegistry {
     return null;
   }
 
+  static final RegExp _site91MdPathPattern = RegExp(
+    r'/vod/(?:play|detail)/id/\d+',
+  );
+
   /// Saved 91md items must keep their parser when another site is selected.
   static bool isSite91MdVideo(VideoItem item) =>
       item.author == '91麻豆' ||
-      RegExp(r'/vod/(?:play|detail)/id/\d+')
-          .hasMatch(item.detailUrl ?? item.id);
+      _site91MdPathPattern.hasMatch(item.detailUrl ?? item.id);
+
+  /// Saved TaiAV items must keep their parser when another site is selected.
+  static bool isTaiAvVideo(VideoItem item) {
+    final target = item.detailUrl ?? item.id;
+    return item.author == 'TaiAV' ||
+        target.contains('taiav.com') ||
+        target.contains('/cn/movie/') ||
+        target.contains('/cn/play/');
+  }
 
   static VideoSource forVideo(VideoItem item, {required VideoSource fallback}) {
     if (isSite91MdVideo(item)) return byId('site91md') ?? fallback;
+    if (isTaiAvVideo(item)) return byId('taiav') ?? fallback;
     return fallback;
   }
 

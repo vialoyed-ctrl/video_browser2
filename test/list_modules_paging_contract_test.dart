@@ -42,7 +42,12 @@ class HanimeFixture extends Hanime1Source {
   final subscriptions = <Completer<Hanime1SubscriptionData>>[];
   final subArgs = <Map<String, Object?>>[];
   @override
-  Future<VideoPage> fetchRankingList(String sort, {int page = 1}) {
+  Future<VideoPage> fetchRankingList(
+    String sort, {
+    int page = 1,
+    bool forceRefresh = false,
+    void Function(VideoPage fresh)? onRevalidated,
+  }) {
     rankArgs.add((sort, page));
     final pending = Completer<VideoPage>();
     ranks.add(pending);
@@ -59,6 +64,7 @@ class HanimeFixture extends Hanime1Source {
     String duration = '',
     List<String> tags = const [],
     bool broad = false,
+    bool forceRefresh = false,
   }) {
     subArgs.add({
       'page': page,
@@ -80,7 +86,12 @@ class PornHubFixture extends PornHubSource {
   final requests = <Completer<VideoPage>>[];
   final arguments = <(String, int)>[];
   @override
-  Future<VideoPage> fetchPathPage(String path, int page) {
+  Future<VideoPage> fetchPathPage(
+    String path,
+    int page, {
+    bool forceRefresh = false,
+    void Function(VideoPage fresh)? onRevalidated,
+  }) {
     arguments.add((path, page));
     final pending = Completer<VideoPage>();
     requests.add(pending);

@@ -12,10 +12,11 @@ import '../../../widgets/retained_page_sliver.dart';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
-
-import '../../../widgets/pull_to_next_page.dart';
+import 'package:flutter/rendering.dart';
 
 import '../../../core/app_theme.dart';
+import '../../../core/responsive_utils.dart';
+import '../../../shared/widgets/shimmer_skeleton.dart';
 
 import 'package:get/get.dart';
 
@@ -41,94 +42,93 @@ class _Hanime1SubscriptionsTabState extends State<Hanime1SubscriptionsTab> {
     final ctrl = Hanime1Controller.to;
     final retainedResults = _buildRetainedResults(ctrl);
 
-    return Obx(() {
-      final isLoggedIn = auth.isLoggedIn.value;
+    return Column(
+      children: [
+        // 未登录提示与一键登录栏
+        Obx(
+          () => auth.isLoggedIn.value
+              ? const SizedBox.shrink()
+              : _buildLoginPrompt(context, ctrl),
+        ),
 
-      return Column(
-        children: [
-          // 未登录提示与一键登录栏
-          if (!isLoggedIn) _buildLoginPrompt(context, ctrl),
+        // 1. 创作者圆形头像横滑列表（还原截图 2：全部、NT00 等）
+        _buildCreatorsBar(context, ctrl),
 
-          // 1. 创作者圆形头像横滑列表（还原截图 2：全部、NT00 等）
-          _buildCreatorsBar(context, ctrl),
+        // 2. 筛选下拉胶囊条（还原截图 2：全部类型 ∨、标签 ∨、排序方式 ∨、发布日期 ∨）
+        _buildFilterBar(context),
 
-          // 2. 筛选下拉胶囊条（还原截图 2：全部类型 ∨、标签 ∨、排序方式 ∨、发布日期 ∨）
-          _buildFilterBar(context),
+        const SizedBox(height: 6),
 
-          const SizedBox(height: 6),
-
-          // 3. 订阅视频网格列表
-          Expanded(
-            child: Obx(() {
-              if (ctrl.isLoadingSub.value && ctrl.subVideos.isEmpty) {
-                return Center(
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2.5,
-                    color: context.cAccent,
-                  ),
+        // 3. 订阅视频网格列表
+        Expanded(
+          child: Obx(() {
+            final isLoggedIn = auth.isLoggedIn.value;
+            final empty = ctrl.subVideos.isEmpty;
+            if (empty) {
+              if (ctrl.isLoadingSub.value) {
+                return ShimmerVideoGrid(
+                  crossAxisCount:
+                      ResponsiveLayout.isWideScreen(context) ? 4 : 2,
                 );
               }
-
-              if (ctrl.subVideos.isEmpty) {
-                return Center(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 32),
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(
-                          Icons.subscriptions_outlined,
-                          size: 48,
+              final error = isLoggedIn ? ctrl.subscriptionsError.value : null;
+              return Center(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 32),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        Icons.subscriptions_outlined,
+                        size: 48,
+                        color: context.cTextSub,
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        error ??
+                            (isLoggedIn
+                                ? '暂无订阅创作者的新视频'
+                                : '登录后可同步关注的创作者与作品'),
+                        style: TextStyle(
+                          fontSize: 13,
                           color: context.cTextSub,
                         ),
-                        const SizedBox(height: 12),
-                        Text(
-                          isLoggedIn ? '暂无订阅创作者的新视频' : '登录后可同步关注的创作者与作品',
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: context.cTextSub,
-                          ),
+                      ),
+                      const SizedBox(height: 14),
+                      FilledButton.tonal(
+                        onPressed: () => ctrl.loadSubscriptions(
+                          creatorQuery: ctrl.selectedCreator.value,
+                          forceRefresh: true,
                         ),
-                        const SizedBox(height: 14),
-                        FilledButton.tonal(
-                          onPressed: () => ctrl.loadSubscriptions(
-                            creatorQuery: ctrl.selectedCreator.value,
-                          ),
-                          child: const Text('刷新'),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              }
-
-              return RefreshIndicator(
-                color: context.cAccent,
-                onRefresh: () => ctrl.loadSubscriptions(
-                  creatorQuery: ctrl.selectedCreator.value,
-                ),
-                // 与官网一致：`.horizontal-row` 是 2 列 CSS grid（行高内容自适应），
-                // 所以用 Hanime1VideoGridSliver 而不是 GridView + 固定 childAspectRatio。
-                child: PullToNextPage(
-                  hasNext: ctrl.hasMoreSub.value,
-                  isLoading: ctrl.isLoadingSub.value,
-                  onNext: ctrl.loadMoreSubscriptions,
-                  child: CustomScrollView(
-                    physics: const AlwaysScrollableScrollPhysics(
-                      parent: BouncingScrollPhysics(),
-                    ),
-                    slivers: [
-                      const SliverToBoxAdapter(child: SizedBox(height: 8)),
-                      retainedResults,
+                        child: const Text('刷新'),
+                      ),
                     ],
                   ),
                 ),
               );
-            }),
-          ),
-        ],
-      );
-    });
+            }
+
+            return RefreshIndicator(
+              color: context.cAccent,
+              onRefresh: () => ctrl.loadSubscriptions(
+                creatorQuery: ctrl.selectedCreator.value,
+                forceRefresh: true,
+              ),
+              child: CustomScrollView(
+                scrollCacheExtent: const ScrollCacheExtent.pixels(300),
+                physics: const AlwaysScrollableScrollPhysics(
+                  parent: BouncingScrollPhysics(),
+                ),
+                slivers: [
+                  const SliverToBoxAdapter(child: SizedBox(height: 8)),
+                  retainedResults,
+                ],
+              ),
+            );
+          }),
+        ),
+      ],
+    );
   }
 
   Widget _buildRetainedResults(Hanime1Controller ctrl) {
@@ -224,7 +224,7 @@ class _Hanime1SubscriptionsTabState extends State<Hanime1SubscriptionsTab> {
       final selected = ctrl.selectedCreator.value;
 
       return Container(
-        height: 86,
+        height: 94,
         padding: const EdgeInsets.symmetric(vertical: 6),
         child: ListView.separated(
           scrollDirection: Axis.horizontal,
@@ -343,88 +343,82 @@ class _Hanime1SubscriptionsTabState extends State<Hanime1SubscriptionsTab> {
   /// 而不是在这里再硬编码一份 —— 官网一共 5 个（全部類型 / 標籤 / 排序方式 /
   /// 發佈日期 / 時長），早期 UI 自己写死了 4 个简体，比官网少一个「時長」。
   Widget _buildFilterBar(BuildContext context) {
-    final parsed = Hanime1Controller.to.subData.value?.filters;
-    final filters = (parsed == null || parsed.isEmpty)
-        ? const <String>['全部類型', '標籤', '排序方式', '發佈日期', '時長']
-        : parsed;
+    const types = <String>['genre', 'tags', 'sort', 'date', 'duration'];
+    final ctrl = Hanime1Controller.to;
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
       child: Row(
         children: [
           Expanded(
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              physics: const BouncingScrollPhysics(),
-              child: Row(
-                children: filters.asMap().entries.map((entry) {
-                  final f = entry.value;
-                  final type = const [
-                    'genre',
-                    'tags',
-                    'sort',
-                    'date',
-                    'duration',
-                  ][entry.key];
-                  final ctrl = Hanime1Controller.to;
-                  final active = switch (type) {
-                    'genre' => ctrl.subscriptionGenre.value.isNotEmpty,
-                    'tags' => ctrl.subscriptionTags.isNotEmpty,
-                    'sort' => ctrl.subscriptionSort.value.isNotEmpty,
-                    'date' => ctrl.subscriptionDate.value.isNotEmpty,
-                    _ => ctrl.subscriptionDuration.value.isNotEmpty,
-                  };
-                  return Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(16),
-                      onTap: () => _openFilter(context, type),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: active
-                              ? context.cAccentContainer
-                              : context.cSurfaceAlt,
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: context.cTextMain.withValues(alpha: 0.15),
-                            width: 0.8,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              f,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: context.cTextMain,
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            Icon(
-                              Icons.arrow_drop_down,
-                              size: 16,
-                              color: context.cTextSub,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
-                }).toList(),
-              ),
-            ),
+            child: Obx(() {
+              final parsed = ctrl.subData.value?.filters;
+              final filters = (parsed == null || parsed.isEmpty)
+                  ? const <String>['全部類型', '標籤', '排序方式', '發佈日期', '時長']
+                  : parsed;
+              return SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                physics: const BouncingScrollPhysics(),
+                child: Row(
+                  children: [
+                    for (final entry in filters.asMap().entries)
+                      if (entry.key < types.length)
+                        _buildFilterChip(context, ctrl, entry.value, types[entry.key]),
+                  ],
+                ),
+              );
+            }),
           ),
           // 橙红色信息小圆圈 (还原截图 2 的 (i) 标)
           Padding(
-            padding: EdgeInsets.only(left: 6),
+            padding: const EdgeInsets.only(left: 6),
             child: Icon(Icons.info_outline, size: 16, color: context.cAccent),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildFilterChip(
+    BuildContext context,
+    Hanime1Controller ctrl,
+    String label,
+    String type,
+  ) {
+    final active = switch (type) {
+      'genre' => ctrl.subscriptionGenre.value.isNotEmpty,
+      'tags' => ctrl.subscriptionTags.isNotEmpty,
+      'sort' => ctrl.subscriptionSort.value.isNotEmpty,
+      'date' => ctrl.subscriptionDate.value.isNotEmpty,
+      _ => ctrl.subscriptionDuration.value.isNotEmpty,
+    };
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: () => _openFilter(context, type),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: active ? context.cAccentContainer : context.cSurfaceAlt,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: context.cTextMain.withValues(alpha: 0.15),
+              width: 0.8,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                style: TextStyle(fontSize: 11.5, color: context.cTextMain),
+              ),
+              const SizedBox(width: 4),
+              Icon(Icons.arrow_drop_down, size: 16, color: context.cTextSub),
+            ],
+          ),
+        ),
       ),
     );
   }

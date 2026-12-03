@@ -80,9 +80,12 @@ class HlsCacheProxy {
   final Set<int> _foregroundSegments = {};
   int _prioritySegment = 0;
   final Set<int> _completedIndices = <int>{};
+  int _contiguousCount = 0;
   HlsPlaylist? _currentPlaylist;
   double _currentDurationSeconds = 0.0;
   Uri? _activeBaseUri;
+
+  static final RegExp _newlineRe = RegExp(r'\r?\n');
 
   /// A cached playlist contains CDN segment URLs, which may be signed. Reuse it
   /// only briefly and only for the exact source URL that produced it.
@@ -185,6 +188,9 @@ class HlsCacheProxy {
     currentActiveVideoId = null;
     _activeDownloadingIndices.clear();
     _completedIndices.clear();
+    _contiguousCount = 0;
+    _currentPlaylist = null;
+    _currentDurationSeconds = 0.0;
     _activeBaseUri = null;
     accelerationProgress.value = 0.0;
     cachedSegments.value = 0;
@@ -265,7 +271,7 @@ class HlsCacheProxy {
     _currentDurationSeconds = playlist.durationSeconds;
 
     // 重写 M3U8 列表分片行
-    final lines = content.split(RegExp(r'\r?\n'));
+    final lines = content.split(_newlineRe);
     final outputLines = <String>[];
     int segIndex = 0;
 
@@ -504,6 +510,7 @@ class HlsCacheProxy {
     // 扫描期间可能已经换片或停止 —— 别把过期结果写进状态。
     if (token.isCancelled || currentActiveVideoId != videoId) return;
 
+    _contiguousCount = 0;
     _completedIndices.addAll(done);
     cachedSegments.value = _completedIndices.length;
     _notifyProgress(videoId);
@@ -691,11 +698,10 @@ class HlsCacheProxy {
     accelerationProgress.value = frac;
 
     final durMs = (_currentDurationSeconds * 1000).toInt();
-    var contiguous = 0;
-    while (_completedIndices.contains(contiguous)) {
-      contiguous++;
+    while (_completedIndices.contains(_contiguousCount)) {
+      _contiguousCount++;
     }
-    final bufferedMs = (contiguous / total * durMs).toInt();
+    final bufferedMs = (_contiguousCount / total * durMs).toInt();
     final bufferedDuration = Duration(milliseconds: bufferedMs);
 
     onProgressUpdate?.call(videoId, frac, bufferedDuration);
@@ -744,9 +750,25 @@ class HlsCacheProxy {
     );
     if (id == currentActiveVideoId) _foregroundSegments.add(idx);
     IOSink? sink;
+    final segCancel = CancelToken();
+    unawaited(
+      generation?.whenCancel.then((_) {
+        if (!segCancel.isCancelled) segCancel.cancel('video switched');
+      }) ??
+          Future<void>.value(),
+    );
+    unawaited(
+      request.response.done.then(
+        (_) {},
+        onError: (_) {
+          if (!segCancel.isCancelled) segCancel.cancel('client closed');
+        },
+      ),
+    );
     try {
       final res = await _dio.get<ResponseBody>(
         rawUrl,
+        cancelToken: segCancel,
         options: Options(
           responseType: ResponseType.stream,
           // 必须用请求里带过来的 ref，不能写死 91porny。
@@ -783,7 +805,7 @@ class HlsCacheProxy {
 
       if (await tempFile.exists()) {
         if (await tempFile.length() > 1024) {
-          if (!segFile.existsSync() || segFile.lengthSync() <= 1024) {
+          if (!await segFile.exists() || await segFile.length() <= 1024) {
             try {
               await tempFile.rename(segFile.path);
             } catch (_) {

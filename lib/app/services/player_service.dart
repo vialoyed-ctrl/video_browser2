@@ -128,8 +128,7 @@ class PlayerService {
   /// 这里按 host 兜住：媒体在 phncdn / pornhub 上一律发 PornHub Referer。
   /// **只影响 PornHub**，其余源逐位不变（91 的媒体在 cdn*.jiuse3.cloud，
   /// hanime1 在 hanime1.me，都不命中该分支）。
-  static String _resolveReferer(String url, String? provided) {
-    final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+  static String _resolveRefererForHost(String host, String? provided) {
     if (host.contains('phncdn') || host.contains('pornhub')) {
       return 'https://cn.pornhub.com/';
     }
@@ -143,12 +142,13 @@ class PlayerService {
     VideoItem? item,
   }) {
     var effectivePlayUrl = playUrl;
+    final parsedUri = Uri.tryParse(effectivePlayUrl);
+    final host = parsedUri?.host.toLowerCase() ?? '';
     final headers = <String, String>{
       'User-Agent': defaultUserAgent,
       'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-      'Referer': _resolveReferer(effectivePlayUrl, referer),
+      'Referer': _resolveRefererForHost(host, referer),
     };
-    final host = Uri.tryParse(effectivePlayUrl)?.host.toLowerCase() ?? '';
     if (host.contains('phncdn') || host.contains('pornhub')) {
       var cookie = 'age_verified=1; platform=pc';
       try {
@@ -352,7 +352,11 @@ class PlayerService {
         // may never finish. Stop this service's wait when ownership ends; the
         // transferred controller still initializes independently for its owner.
         await Future.any<void>([
-          controller.initialize(),
+          controller.initialize().catchError((Object error, StackTrace stack) {
+            if (!ownershipEnded.isCompleted) {
+              Error.throwWithStackTrace(error, stack);
+            }
+          }),
           ownershipEnded.future,
         ]);
         if (generation != _preOpenGeneration) {

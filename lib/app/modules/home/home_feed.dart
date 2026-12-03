@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:get/get.dart';
 
 import '../../core/app_theme.dart';
@@ -7,6 +8,7 @@ import '../../data/models/video_item.dart';
 import '../../data/sources/site91md_source.dart';
 import '../../data/sources/video_source.dart';
 import '../../routes/app_navigator.dart';
+import '../../shared/widgets/shimmer_skeleton.dart';
 import '../../widgets/append_pagination_footer.dart';
 import '../../widgets/bili_video_card.dart';
 import '../../widgets/common.dart';
@@ -32,7 +34,9 @@ class HomeFeed extends StatelessWidget {
           controller.source is Site91MdSource || controller.videos.isEmpty;
       if (replacesContent) {
         if (controller.loadingFirst.value) {
-          return const Center(child: CircularProgressIndicator());
+          return ShimmerVideoGrid(
+            crossAxisCount: ResponsiveLayout.isWideScreen(context) ? 4 : 2,
+          );
         }
         final error = controller.error.value;
         if (error != null) {
@@ -72,11 +76,12 @@ class _HomeVideoGrid extends StatelessWidget {
         onNext: controller.retryOrLoadMore,
       ),
     );
-    return Obx(
-      () => RefreshIndicator(
-        onRefresh: controller.loadFirstPage,
-        child: CustomScrollView(
+    return RefreshIndicator(
+      onRefresh: controller.loadFirstPage,
+      child: Obx(
+        () => CustomScrollView(
           controller: controller.scroll,
+          scrollCacheExtent: const ScrollCacheExtent.pixels(300),
           physics: const AlwaysScrollableScrollPhysics(
             parent: BouncingScrollPhysics(),
           ),
@@ -87,7 +92,7 @@ class _HomeVideoGrid extends StatelessWidget {
               key: ValueKey(
                 '${controller.source.id}:${controller.currentChannel.value}:${controller.currentCategory.value?.path}',
               ),
-              items: List.of(controller.videos),
+              items: List.of(controller.videos, growable: false),
               page: controller.currentPage.value,
               preserveEmptyAppend: controller.paging.lastLoadWasAppend,
               replacementGeneration:
@@ -133,11 +138,11 @@ class _HomeHeader extends StatelessWidget {
 
       return Container(
         margin: const EdgeInsets.fromLTRB(8, 8, 8, 4),
-        padding: const EdgeInsets.all(10),
+        padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
           color: context.cSurface,
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: context.cBorder),
+          borderRadius: BorderRadius.circular(AppRadius.md + 2),
+          border: Border.all(color: context.cCardBorder, width: 0.8),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -196,20 +201,22 @@ class _HomeHeader extends StatelessWidget {
               runSpacing: 6,
               children: displayKws.map((kw) {
                 return InkWell(
-                  borderRadius: BorderRadius.circular(4),
+                  borderRadius: BorderRadius.circular(AppRadius.sm),
                   onTap: () => controller.searchKeyword(kw),
                   child: Container(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 7,
-                      vertical: 3,
+                      horizontal: 9,
+                      vertical: 4,
                     ),
                     decoration: BoxDecoration(
                       color: isDark
-                          ? theme.colorScheme.primary.withValues(alpha: 0.12)
-                          : theme.colorScheme.primary.withValues(alpha: 0.08),
-                      borderRadius: BorderRadius.circular(4),
+                          ? theme.colorScheme.primary.withValues(alpha: 0.14)
+                          : theme.colorScheme.primaryContainer.withValues(
+                              alpha: 0.45,
+                            ),
+                      borderRadius: BorderRadius.circular(AppRadius.sm),
                       border: Border.all(
-                        color: theme.colorScheme.primary.withValues(alpha: 0.4),
+                        color: theme.colorScheme.primary.withValues(alpha: 0.28),
                         width: 0.8,
                       ),
                     ),
@@ -217,7 +224,9 @@ class _HomeHeader extends StatelessWidget {
                       kw,
                       style: TextStyle(
                         fontSize: 11.5,
-                        color: theme.colorScheme.primary,
+                        color: isDark
+                            ? theme.colorScheme.primary
+                            : theme.colorScheme.onPrimaryContainer,
                         fontWeight: FontWeight.w500,
                       ),
                     ),
@@ -258,13 +267,13 @@ class _HomeHeader extends StatelessWidget {
                   ),
                   decoration: BoxDecoration(
                     color: isSelected
-                        ? theme.colorScheme.primary
-                        : (context.cSurfaceAlt),
+                        ? theme.colorScheme.primaryContainer
+                        : context.cSurfaceAlt,
                     borderRadius: BorderRadius.circular(20),
                     border: Border.all(
                       color: isSelected
                           ? theme.colorScheme.primary
-                          : (context.cBorder),
+                          : context.cCardBorder,
                       width: 0.8,
                     ),
                   ),
@@ -273,10 +282,10 @@ class _HomeHeader extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 12.5,
                       fontWeight: isSelected
-                          ? FontWeight.bold
+                          ? FontWeight.w600
                           : FontWeight.normal,
                       color: isSelected
-                          ? context.scheme.onPrimary
+                          ? context.scheme.onPrimaryContainer
                           : context.cTextMain,
                     ),
                   ),

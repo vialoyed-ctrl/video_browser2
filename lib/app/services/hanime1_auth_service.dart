@@ -14,14 +14,27 @@ import 'package:html/parser.dart' as html_parser;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/app_logger.dart';
+import 'hanime1_web_session.dart';
 
 class Hanime1AuthService extends GetxService {
+  Hanime1AuthService({Dio? dio}) : _dioInstance = dio;
+
   static Hanime1AuthService get to => Get.find<Hanime1AuthService>();
+  static Hanime1AuthService? get maybeTo =>
+      Get.isRegistered<Hanime1AuthService>()
+      ? Get.find<Hanime1AuthService>()
+      : null;
 
   static const String _prefCookieKey = 'hanime1_cookies';
   static const String _prefUsernameKey = 'hanime1_username';
   static const String _prefUserIdKey = 'hanime1_user_id';
   static const String _prefEmailKey = 'hanime1_email';
+  static const String _prefLoggedInKey = 'hanime1_logged_in';
+  static const String _prefBrowserSessionKey = 'hanime1_browser_session';
+
+  static const String _mobileUserAgent =
+      'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 
   final RxBool isLoggedIn = false.obs;
   final RxString username = ''.obs;
@@ -30,123 +43,501 @@ class Hanime1AuthService extends GetxService {
   final RxBool isLoggingIn = false.obs;
 
   final Map<String, String> _cookies = <String, String>{};
+  Future<String>? _uidRecoveryFuture;
+  int _sessionVersion = 0;
+  Hanime1WebSession? _browserSession;
+  bool get usesBrowserSession => _browserSession != null;
 
-  String get cookieHeader =>
-      _cookies.entries.map((e) => '${e.key}=${e.value}').join('; ');
+  String get cookieHeader => _encodeCookies(_cookies);
 
-  late final Dio _dio;
+  static String _encodeCookies(Map<String, String> cookies) =>
+      cookies.entries.map((e) => '${e.key}=${e.value}').join('; ');
+
+  Dio? _dioInstance;
+  Dio get _dio => _dioInstance ??= Dio(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 15),
+      receiveTimeout: const Duration(seconds: 15),
+      headers: {
+        'User-Agent': _mobileUserAgent,
+        'Referer': 'https://hanime1.me/',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      },
+      validateStatus: (status) => status != null && status < 500,
+    ),
+  );
 
   Future<Hanime1AuthService> init() async {
-    _dio = Dio(
-      BaseOptions(
-        connectTimeout: const Duration(seconds: 15),
-        receiveTimeout: const Duration(seconds: 15),
-        headers: {
-          'Referer': 'https://hanime1.me/',
-          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        },
-        validateStatus: (status) => status != null && status < 500,
-      ),
-    );
-
+    _dio;
     await _restoreSession();
     return this;
   }
 
-  void _mergeSetCookies(List<String>? setCookies) {
-    if (setCookies == null || setCookies.isEmpty) return;
-    for (final sc in setCookies) {
-      final pair = sc.split(';').first.split('=');
-      if (pair.length >= 2) {
-        final k = pair[0].trim();
-        final v = pair.sublist(1).join('=').trim();
-        if (k.isNotEmpty) {
-          _cookies[k] = v;
-        }
+  static void _readCookies(
+    Map<String, String> cookies,
+    Iterable<String> pairs,
+  ) {
+    for (final pair in pairs) {
+      final separator = pair.indexOf('=');
+      if (separator <= 0) continue;
+      final name = pair.substring(0, separator).trim();
+      final value = pair.substring(separator + 1).trim();
+      if (name.isEmpty) continue;
+      if (value.isEmpty) {
+        cookies.remove(name);
+      } else {
+        cookies[name] = value;
       }
     }
   }
 
+  static Map<String, String> _parseCookieHeader(String header) {
+    final cookies = <String, String>{};
+    final raw = header.trim().replaceFirst(
+      RegExp(r'^cookie:\s*', caseSensitive: false),
+      '',
+    );
+    _readCookies(cookies, raw.split(';'));
+    return cookies;
+  }
+
+  static void _mergeSetCookies(
+    Map<String, String> cookies,
+    List<String>? values,
+  ) {
+    _readCookies(
+      cookies,
+      (values ?? const <String>[]).map((value) => value.split(';').first),
+    );
+  }
+
+  static bool _hasSessionCookie(Map<String, String> cookies) =>
+      cookies.containsKey('hanime1_session') || _hasRememberCookie(cookies);
+
+  static bool _hasRememberCookie(Map<String, String> cookies) => cookies.keys
+      .any((key) => key == 'remember_web' || key.startsWith('remember_web_'));
+
   /// Keep the persisted login session in sync with cookies refreshed by the site.
-  void updateSessionCookies(List<String>? setCookies) {
-    if (setCookies == null || setCookies.isEmpty) return;
+  void updateSessionCookies(List<String>? setCookies, {String? requestCookie}) {
+    if (!isLoggedIn.value || setCookies == null || setCookies.isEmpty) return;
     final previous = cookieHeader;
-    _mergeSetCookies(setCookies);
+    if (requestCookie != null && requestCookie != previous) return;
+    _mergeSetCookies(_cookies, setCookies);
     if (previous != cookieHeader) unawaited(_saveSession());
   }
 
-  Future<void> _restoreSession() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final savedCookies = prefs.getString(_prefCookieKey);
-      final savedUser = prefs.getString(_prefUsernameKey);
-      final savedUid = prefs.getString(_prefUserIdKey);
-      final savedMail = prefs.getString(_prefEmailKey);
-
-      if (savedCookies != null && savedCookies.isNotEmpty) {
-        for (final pairStr in savedCookies.split(';')) {
-          final pair = pairStr.split('=');
-          if (pair.length >= 2) {
-            _cookies[pair[0].trim()] = pair.sublist(1).join('=').trim();
-          }
-        }
-      }
-
-      if (_cookies.containsKey('hanime1_session') ||
-          _cookies.keys.any((k) => k.startsWith('remember_web'))) {
-        isLoggedIn.value = true;
-        username.value = savedUser ?? 'Hanime1 用户';
-        userId.value = savedUid ?? '';
-        userEmail.value = savedMail ?? '';
-        AppLogger.i(
-          'Hanime1Auth',
-          '已恢复 Hanime1 登录会话: ${username.value} (UID: ${userId.value})',
-        );
-      }
-    } catch (e) {
-      AppLogger.w('Hanime1Auth', '恢复本地登录凭据异常: $e');
+  /// Only retire the account whose request was redirected to the login page.
+  Future<void> rejectSession(String requestCookie) async {
+    if (isLoggedIn.value &&
+        requestCookie.isNotEmpty &&
+        requestCookie == cookieHeader) {
+      await logout();
     }
   }
 
+  /// Extract the logged-in user's numeric UID from any Hanime1 HTML page.
+  static String extractUidFromHtml(String html) {
+    if (html.isEmpty) return '';
+    final doc = html_parser.parse(html);
+
+    // 1. Prioritize own-account menu links (/user/{uid}/histories|saves|likes|playlists|edit)
+    final ownLinkRe = RegExp(
+      r'/user/(\d+)/(?:histories|saves|likes|playlists|uploaded|uploading|edit)\b',
+    );
+    for (final a in doc.querySelectorAll('a[href*="/user/"]')) {
+      final href = a.attributes['href'] ?? '';
+      final m = ownLinkRe.firstMatch(href);
+      if (m != null) return m.group(1)!;
+    }
+
+    // 2. Hidden input / meta tag
+    final userIdInput = doc
+        .querySelector('input[name="user_id"]')
+        ?.attributes['value']
+        ?.trim();
+    if (userIdInput != null && RegExp(r'^\d+$').hasMatch(userIdInput)) {
+      return userIdInput;
+    }
+
+    // 3. Profile page explicit UID label
+    final statsId =
+        doc.querySelector('.profile-sub-stats-id')?.text.trim() ?? '';
+    final statsMatch = RegExp(r'(\d+)').firstMatch(statsId);
+    if (statsMatch != null) return statsMatch.group(1)!;
+
+    // 4. Fallback: nav/header or first /user/{digits} link
+    final genericRe = RegExp(r'/user/(\d+)(?:[/?#]|$)');
+    for (final selector in const [
+      'nav a[href*="/user/"]',
+      'header a[href*="/user/"]',
+      '.dropdown-menu a[href*="/user/"]',
+      'a[href*="/user/"]',
+    ]) {
+      for (final a in doc.querySelectorAll(selector)) {
+        final href = a.attributes['href'] ?? '';
+        final m = genericRe.firstMatch(href);
+        if (m != null) return m.group(1)!;
+      }
+    }
+    return '';
+  }
+
+  static final RegExp _logoutMarkerRe = RegExp(
+    r'''(?:action|href)\s*=\s*["'](?:https?://hanime1\.me)?/logout/?["']''',
+    caseSensitive: false,
+  );
+  static final RegExp _privateUidRe = RegExp(
+    r'''href\s*=\s*["'](?:https?://hanime1\.me)?/user/(\d+)/(?:histories|saves|edit|uploading)/?["']''',
+    caseSensitive: false,
+  );
+  static final RegExp _accountUidRe = RegExp(
+    r'''href\s*=\s*["'](?:https?://hanime1\.me)?/user/(\d+)(?:/(?:likes|playlists|uploaded))?/?["']''',
+    caseSensitive: false,
+  );
+  static final RegExp _profileNameRe = RegExp(
+    r'''class\s*=\s*["'][^"']*\bprofile-display-name\b[^"']*["'][^>]*>(.*?)</''',
+    caseSensitive: false,
+    dotAll: true,
+  );
+  static final RegExp _h1NameRe = RegExp(
+    r'<h1\b[^>]*>(.*?)</h1>',
+    caseSensitive: false,
+    dotAll: true,
+  );
+  static final RegExp _htmlTagRe = RegExp(r'<[^>]*>');
+
+  static bool hasAuthenticatedMarkers(String html) {
+    return _logoutMarkerRe.hasMatch(html);
+  }
+
+  static String? _sitePath(String? target) {
+    final uri = Uri.tryParse(target ?? '');
+    if (uri == null || (uri.hasAuthority && uri.host != 'hanime1.me')) {
+      return null;
+    }
+    return uri.path;
+  }
+
+  static String _extractAccountUid(String html) {
+    if (!hasAuthenticatedMarkers(html)) return '';
+    final privateUids = <String>{};
+    for (final m in _privateUidRe.allMatches(html)) {
+      final uid = m.group(1);
+      if (uid != null && uid.isNotEmpty) privateUids.add(uid);
+    }
+    if (privateUids.length == 1) return privateUids.single;
+    if (!_accountUidRe.hasMatch(html)) return '';
+    final doc = html_parser.parse(html);
+    final accountPath = RegExp(
+      r'^/user/(\d+)(?:/(?:likes|playlists|uploaded))?/?$',
+    );
+    final menuUids = doc
+        .querySelectorAll('nav a[href], header a[href], .dropdown-menu a[href]')
+        .map((link) {
+          return accountPath
+              .firstMatch(_sitePath(link.attributes['href']) ?? '')
+              ?.group(1);
+        })
+        .whereType<String>()
+        .toSet();
+    return menuUids.length == 1 ? menuUids.single : '';
+  }
+
+  /// The browser has already received this authenticated first-party page.
+  Future<bool> loginFromBrowser(String html, {String email = ''}) async {
+    final uid = _extractAccountUid(html);
+    if (uid.isEmpty) return false;
+    _acceptSession({}, uid: uid, email: email.trim(), browser: true);
+    await _saveSession();
+    AppLogger.i('Hanime1Auth', '已從官網 WebView 確認帳戶');
+    return true;
+  }
+
+  Future<Hanime1AccountPage> fetchBrowserAccountPage(Uri uri) async {
+    final browser = _browserSession;
+    final version = _sessionVersion;
+    final uid = userId.value;
+    if (browser == null ||
+        !isLoggedIn.value ||
+        uid.isEmpty ||
+        !(uri.path == '/subscriptions' ||
+            uri.path == '/playlist' ||
+            uri.path == '/user/$uid' ||
+            uri.path.startsWith('/user/$uid/'))) {
+      throw StateError('No matching browser account');
+    }
+    final page = await browser.get(uri);
+    if (version != _sessionVersion) return (status: null, path: '', html: '');
+    if (page.path == '/login' || page.path == '/login/') {
+      await logout();
+    } else if (_extractAccountUid(page.html) != uid) {
+      return (status: page.status, path: page.path, html: '');
+    } else if (page.status == null || page.status == 0) {
+      return (status: 200, path: page.path, html: page.html);
+    }
+    return page;
+  }
+
+  static String extractDisplayNameFromHtml(String html) {
+    if (html.isEmpty) return '';
+    final profileMatch = _profileNameRe.firstMatch(html);
+    if (profileMatch != null) {
+      final text = profileMatch.group(1)!.replaceAll(_htmlTagRe, '').trim();
+      if (text.isNotEmpty) return text;
+    }
+    final h1Match = _h1NameRe.firstMatch(html);
+    return h1Match == null
+        ? ''
+        : h1Match.group(1)!.replaceAll(_htmlTagRe, '').trim();
+  }
+
+  /// Passively backfill missing UID from any authenticated HTML already fetched by Hanime1Source.
+  bool tryBackfillUidFromHtml(String html) {
+    if (!isLoggedIn.value || html.isEmpty) return false;
+    if (userId.value.isNotEmpty) return true;
+    final uid = _extractAccountUid(html);
+    if (uid.isEmpty) return false;
+    userId.value = uid;
+    final name = extractDisplayNameFromHtml(html);
+    if (name.isNotEmpty &&
+        (username.value.isEmpty || username.value == 'Hanime1 用户')) {
+      username.value = name;
+    }
+    unawaited(_saveSession());
+    AppLogger.i('Hanime1Auth', '已自动补全 Hanime1 UID: $uid');
+    return true;
+  }
+
+  /// Sync profile metadata (UID / displayName) discovered from `/user/{uid}`.
+  void syncProfileIdentity({String? uid, String? displayName}) {
+    if (!isLoggedIn.value) return;
+    var changed = false;
+    final cleanUid = uid?.trim() ?? '';
+    if (cleanUid.isNotEmpty && userId.value != cleanUid) {
+      userId.value = cleanUid;
+      changed = true;
+    }
+    final cleanName = displayName?.trim() ?? '';
+    if (cleanName.isNotEmpty && username.value != cleanName) {
+      username.value = cleanName;
+      changed = true;
+    }
+    if (changed) unawaited(_saveSession());
+  }
+
+  /// Recover missing UID from an already-authenticated cookie or browser session (deduplicated).
+  Future<String> ensureUserId({bool force = false}) {
+    if (!isLoggedIn.value) return Future<String>.value('');
+    if (!force && userId.value.isNotEmpty) {
+      return Future<String>.value(userId.value);
+    }
+    if (_cookies.isEmpty && _browserSession == null) {
+      return Future<String>.value('');
+    }
+    return _uidRecoveryFuture ??= _recoverUserIdInternal().whenComplete(() {
+      _uidRecoveryFuture = null;
+    });
+  }
+
+  Future<String> _recoverUserIdInternal() async {
+    final version = _sessionVersion;
+    if (_cookies.isEmpty && _browserSession != null) {
+      try {
+        final page = await _browserSession!.get(
+          Uri.parse('https://hanime1.me/subscriptions'),
+        );
+        if (version != _sessionVersion) return userId.value;
+        if (page.path == '/login' || page.path == '/login/') {
+          await logout();
+          return '';
+        }
+        final uid = _extractAccountUid(page.html);
+        if (uid.isNotEmpty) {
+          userId.value = uid;
+          await _saveSession();
+        }
+      } catch (e) {
+        AppLogger.w('Hanime1Auth', 'WebView 會話 UID 恢復失敗: $e');
+      }
+      return userId.value;
+    }
+    final requestCookie = cookieHeader;
+    final candidate = Map<String, String>.of(_cookies);
+    final result = await _probeSession(candidate);
+    if (version != _sessionVersion || requestCookie != cookieHeader) {
+      return userId.value;
+    }
+    if (result.expired) {
+      await rejectSession(requestCookie);
+    } else if (result.uid.isNotEmpty) {
+      _cookies
+        ..clear()
+        ..addAll(candidate);
+      userId.value = result.uid;
+      await _saveSession();
+    }
+    return userId.value;
+  }
+
+  Future<({String uid, bool expired})> _probeSession(
+    Map<String, String> candidate,
+  ) async {
+    for (final path in const ['/subscriptions', '/']) {
+      try {
+        final response = await _dio.get<String>(
+          'https://hanime1.me$path',
+          options: Options(headers: {'Cookie': _encodeCookies(candidate)}),
+        );
+        final responsePath = _sitePath(response.realUri.toString());
+        if (responsePath == '/login' || responsePath == '/login/') {
+          AppLogger.w('Hanime1Auth', '會話驗證：$path 轉回登入頁');
+          return (uid: '', expired: true);
+        }
+        if (response.statusCode != 200 || responsePath == null) {
+          AppLogger.w('Hanime1Auth', '會話驗證：$path HTTP ${response.statusCode}');
+          continue;
+        }
+        _mergeSetCookies(candidate, response.headers['set-cookie']);
+        final uid = _extractAccountUid(response.data ?? '');
+        if (uid.isNotEmpty && _hasSessionCookie(candidate)) {
+          return (uid: uid, expired: false);
+        }
+      } on DioException catch (error) {
+        AppLogger.w(
+          'Hanime1Auth',
+          '會話驗證：$path ${error.type.name} ${error.response?.statusCode ?? ''}',
+        );
+      }
+    }
+    AppLogger.w('Hanime1Auth', '會話驗證：未取得已登入帳戶的 UID');
+    return (uid: '', expired: false);
+  }
+
+  Future<void> _restoreSession() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedUid = (prefs.getString(_prefUserIdKey) ?? '').trim();
+    final savedEmail = prefs.getString(_prefEmailKey) ?? '';
+    final candidate = _parseCookieHeader(prefs.getString(_prefCookieKey) ?? '');
+    final hasUid = RegExp(r'^\d+$').hasMatch(savedUid);
+    if (hasUid && (prefs.getBool(_prefBrowserSessionKey) ?? false)) {
+      _acceptSession(
+        {},
+        uid: savedUid,
+        email: savedEmail,
+        displayName: prefs.getString(_prefUsernameKey) ?? '',
+        browser: true,
+      );
+      return;
+    }
+    final hasProof =
+        hasUid ||
+        (prefs.getBool(_prefLoggedInKey) ?? false) ||
+        _hasRememberCookie(candidate);
+
+    if (!_hasSessionCookie(candidate) || !hasProof) {
+      if (prefs.containsKey(_prefCookieKey)) await logout();
+      return;
+    }
+
+    if (hasUid) {
+      _acceptSession(
+        candidate,
+        uid: savedUid,
+        email: savedEmail,
+        displayName: prefs.getString(_prefUsernameKey) ?? '',
+      );
+    } else {
+      // Earlier versions could save a session without a confirmed account.
+      unawaited(
+        _loginWithCookies(candidate, email: savedEmail, restoring: true),
+      );
+    }
+  }
+
+  void _acceptSession(
+    Map<String, String> candidate, {
+    required String uid,
+    required String email,
+    String displayName = '',
+    bool browser = false,
+  }) {
+    _sessionVersion++;
+    _browserSession = browser ? Hanime1WebSession() : null;
+    _cookies
+      ..clear()
+      ..addAll(candidate);
+    userEmail.value = email;
+    userId.value = uid;
+    username.value = displayName.isEmpty ? 'Hanime1 用户' : displayName;
+    isLoggedIn.value = true;
+  }
+
   Future<void> _saveSession() async {
+    final version = _sessionVersion;
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_prefCookieKey, cookieHeader);
-      await prefs.setString(_prefUsernameKey, username.value);
-      await prefs.setString(_prefUserIdKey, userId.value);
-      await prefs.setString(_prefEmailKey, userEmail.value);
+      if (version != _sessionVersion || !isLoggedIn.value) return;
+      await Future.wait([
+        prefs.setString(_prefCookieKey, cookieHeader),
+        prefs.setString(_prefUsernameKey, username.value),
+        prefs.setString(_prefUserIdKey, userId.value),
+        prefs.setString(_prefEmailKey, userEmail.value),
+        prefs.setBool(_prefLoggedInKey, true),
+        prefs.setBool(_prefBrowserSessionKey, usesBrowserSession),
+      ]);
     } catch (e) {
       AppLogger.w('Hanime1Auth', '保存本地登录凭据异常: $e');
     }
   }
 
-  /// 账号密码原生极速登录
-  Future<bool> login(String email, String password) async {
+  /// Verify WebView or imported cookies before publishing the account.
+  Future<bool> loginWithCookies(String rawCookie, {String email = ''}) =>
+      _loginWithCookies(_parseCookieHeader(rawCookie), email: email.trim());
+
+  Future<bool> _loginWithCookies(
+    Map<String, String> candidate, {
+    required String email,
+    bool restoring = false,
+  }) async {
+    if (isLoggingIn.value || !_hasSessionCookie(candidate)) return false;
+    final version = _sessionVersion;
     isLoggingIn.value = true;
     try {
-      AppLogger.i('Hanime1Auth', '开始登录 Hanime1');
-
-      // 1. GET /login 提取 CSRF Token 与初始 Cookie
-      final getResp = await _dio.get<String>(
-        'https://hanime1.me/login',
-        options: Options(headers: {'Referer': 'https://hanime1.me/'}),
-      );
-
-      _mergeSetCookies(getResp.headers['set-cookie']);
-
-      final html = getResp.data ?? '';
-      final doc = html_parser.parse(html);
-      final tokenInput = doc.querySelector('input[name="_token"]');
-      final csrfToken = tokenInput?.attributes['value'] ?? '';
-
-      if (csrfToken.isEmpty) {
-        AppLogger.e('Hanime1Auth', '未能提取到 CSRF Token');
+      final result = await _probeSession(candidate);
+      if (version != _sessionVersion) return false;
+      if (result.uid.isEmpty) {
+        if (restoring && result.expired) await logout();
         return false;
       }
+      _acceptSession(candidate, uid: result.uid, email: email);
+      await _saveSession();
+      AppLogger.i('Hanime1Auth', '會話驗證成功');
+      return true;
+    } finally {
+      isLoggingIn.value = false;
+    }
+  }
 
-      // 2. POST /login 提交凭证
-      final postResp = await _dio.post<String>(
-        'https://hanime1.me/login',
+  /// Legacy direct sign-in, used by callers that do not open the WebView.
+  Future<bool> login(String email, String password) async {
+    if (isLoggingIn.value) return false;
+    final version = _sessionVersion;
+    isLoggingIn.value = true;
+    final candidate = <String, String>{};
+    try {
+      const url = 'https://hanime1.me/login';
+      final loginPage = await _dio.get<String>(url);
+      _mergeSetCookies(candidate, loginPage.headers['set-cookie']);
+      final csrfToken =
+          html_parser
+              .parse(loginPage.data ?? '')
+              .querySelector('input[name="_token"]')
+              ?.attributes['value'] ??
+          '';
+      if (csrfToken.isEmpty || version != _sessionVersion) return false;
+
+      final response = await _dio.post<String>(
+        url,
         data: {
           '_token': csrfToken,
           'email': email.trim(),
@@ -154,83 +545,36 @@ class Hanime1AuthService extends GetxService {
         },
         options: Options(
           contentType: Headers.formUrlEncodedContentType,
-          headers: {
-            'Cookie': cookieHeader,
-            'Referer': 'https://hanime1.me/login',
-          },
+          headers: {'Cookie': _encodeCookies(candidate), 'Referer': url},
           followRedirects: false,
         ),
       );
-
-      _mergeSetCookies(postResp.headers['set-cookie']);
-
-      // 检查登录后 Cookie 是否包含已鉴权 Session
-      final hasSession =
-          _cookies.containsKey('hanime1_session') ||
-          _cookies.keys.any((k) => k.startsWith('remember_web'));
-      if (!hasSession) {
-        AppLogger.w('Hanime1Auth', '登录失败：未收到有效鉴权 Cookie');
+      final target = Uri.tryParse(response.headers.value('location') ?? '');
+      if (response.statusCode != 302 ||
+          target == null ||
+          target.path.isEmpty ||
+          target.path == '/login' ||
+          version != _sessionVersion) {
         return false;
       }
-
-      // 3. 验证并提取用户资料
-      final checkResp = await _dio.get<String>(
-        'https://hanime1.me/subscriptions',
-        options: Options(
-          headers: {'Cookie': cookieHeader, 'Referer': 'https://hanime1.me/'},
-        ),
-      );
-
-      _mergeSetCookies(checkResp.headers['set-cookie']);
-
-      final checkHtml = checkResp.data ?? '';
-      final checkDoc = html_parser.parse(checkHtml);
-
-      // 从页面寻找 /user/{id} 链接
-      String parsedUid = '';
-      for (final a in checkDoc.querySelectorAll('a[href*="/user/"]')) {
-        final href = a.attributes['href'] ?? '';
-        final m = RegExp(r'/user/(\d+)').firstMatch(href);
-        if (m != null) {
-          parsedUid = m.group(1)!;
-          break;
-        }
-      }
-
-      String parsedName = 'Hanime1 用户';
-      if (parsedUid.isNotEmpty) {
-        // 请求个人中心获取真实昵称
-        final userResp = await _dio.get<String>(
-          'https://hanime1.me/user/$parsedUid',
-          options: Options(
-            headers: {'Cookie': cookieHeader, 'Referer': 'https://hanime1.me/'},
-          ),
-        );
-        final userDoc = html_parser.parse(userResp.data ?? '');
-        final h1 = userDoc.querySelector('h1');
-        if (h1 != null && h1.text.trim().isNotEmpty) {
-          parsedName = h1.text.trim();
-        }
-      }
-
-      userEmail.value = email.trim();
-      userId.value = parsedUid;
-      username.value = parsedName;
-      isLoggedIn.value = true;
-
+      _mergeSetCookies(candidate, response.headers['set-cookie']);
+      if (!_hasSessionCookie(candidate)) return false;
+      final result = await _probeSession(candidate);
+      if (result.uid.isEmpty || version != _sessionVersion) return false;
+      _acceptSession(candidate, uid: result.uid, email: email.trim());
       await _saveSession();
-      AppLogger.i('Hanime1Auth', '登录成功');
       return true;
-    } catch (e, stack) {
-      AppLogger.e('Hanime1Auth', '登录异常: $e', e, stack);
+    } on DioException catch (error) {
+      AppLogger.w('Hanime1Auth', '原生登入失敗：${error.type.name}');
       return false;
     } finally {
       isLoggingIn.value = false;
     }
   }
 
-  /// 退出登录
   Future<void> logout() async {
+    final version = ++_sessionVersion;
+    _browserSession = null;
     _cookies.clear();
     isLoggedIn.value = false;
     username.value = '';
@@ -238,11 +582,15 @@ class Hanime1AuthService extends GetxService {
     userEmail.value = '';
 
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_prefCookieKey);
-    await prefs.remove(_prefUsernameKey);
-    await prefs.remove(_prefUserIdKey);
-    await prefs.remove(_prefEmailKey);
-
+    if (version != _sessionVersion) return;
+    await Future.wait([
+      prefs.remove(_prefCookieKey),
+      prefs.remove(_prefUsernameKey),
+      prefs.remove(_prefUserIdKey),
+      prefs.remove(_prefEmailKey),
+      prefs.remove(_prefLoggedInKey),
+      prefs.remove(_prefBrowserSessionKey),
+    ]);
     AppLogger.i('Hanime1Auth', '已退出登录');
   }
 }

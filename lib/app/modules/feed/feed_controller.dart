@@ -53,6 +53,7 @@ class FeedController extends GetxController {
   /// 内存中已拉取聚合排序的全部视频池（按时间从新到旧排好）
   final List<VideoItem> _aggregatedPool = <VideoItem>[];
   final Set<String> _seenVideoIds = <String>{};
+  final Map<String, DateTime> _publishedDateCache = <String, DateTime>{};
 
   /// 每个作者已拉取到的网站底层页码：author -> fetchedPage
   final Map<String, int> _authorFetchedPages = <String, int>{};
@@ -104,6 +105,7 @@ class FeedController extends GetxController {
       displayVideos.clear();
       _aggregatedPool.clear();
       _seenVideoIds.clear();
+      _publishedDateCache.clear();
       totalPages.value = 1;
       totalCount.value = 0;
       currentPage.value = 1;
@@ -114,6 +116,7 @@ class FeedController extends GetxController {
       currentPage.value = 1;
       _aggregatedPool.clear();
       _seenVideoIds.clear();
+      _publishedDateCache.clear();
       _authorFetchedPages.clear();
     }
 
@@ -237,19 +240,33 @@ class FeedController extends GetxController {
     PreloadService.instance.preloadList(pageItems);
   }
 
-  /// 拉取全部关注作者的一批视频并合并排序
+  /// 拉取全部关注作者的一批视频并合并排序（限流并发，避免打满连接池触发风控）
   Future<void> _fetchAggregatedMore(int request) async {
     final authors = subscriptions;
     if (authors.isEmpty) return;
 
-    final List<Future<List<VideoItem>>> futures = [];
+    const int maxConcurrent = 4;
+    final results = List<List<VideoItem>>.filled(
+      authors.length,
+      const <VideoItem>[],
+    );
+    var cursor = 0;
 
-    for (final author in authors) {
-      final nextPage = (_authorFetchedPages[author] ?? 0) + 1;
-      futures.add(_fetchAuthorPage(author, nextPage));
+    Future<void> worker() async {
+      while (true) {
+        if (isClosed || request != _request) return;
+        final index = cursor++;
+        if (index >= authors.length) return;
+        final author = authors[index];
+        final nextPage = (_authorFetchedPages[author] ?? 0) + 1;
+        results[index] = await _fetchAuthorPage(author, nextPage);
+      }
     }
 
-    final results = await Future.wait(futures);
+    final workerCount = min(maxConcurrent, authors.length);
+    await Future.wait<void>(
+      List<Future<void>>.generate(workerCount, (_) => worker()),
+    );
     if (isClosed || request != _request) return;
 
     for (int i = 0; i < authors.length; i++) {
@@ -269,16 +286,19 @@ class FeedController extends GetxController {
     _sortAggregatedPool();
   }
 
-  /// 拉取单个作者的视频
+  /// 拉取单个作者的视频（并发拉取连续 2 页以凑足 24 个视频）
   Future<void> _fetchSingleAuthorMore(String author, int request) async {
-    // 每次拉取 2 页以凑足 24 个视频
-    for (int k = 0; k < 2; k++) {
-      final nextPage = (_authorFetchedPages[author] ?? 0) + 1;
-      final items = await _fetchAuthorPage(author, nextPage);
-      if (isClosed || request != _request) return;
-      if (items.isEmpty) break;
+    final basePage = _authorFetchedPages[author] ?? 0;
+    final pages = await Future.wait<List<VideoItem>>(<Future<List<VideoItem>>>[
+      _fetchAuthorPage(author, basePage + 1),
+      _fetchAuthorPage(author, basePage + 2),
+    ]);
+    if (isClosed || request != _request) return;
 
-      _authorFetchedPages[author] = nextPage;
+    for (int k = 0; k < pages.length; k++) {
+      final items = pages[k];
+      if (items.isEmpty) break;
+      _authorFetchedPages[author] = basePage + k + 1;
       for (final item in items) {
         if (_seenVideoIds.add(item.id)) {
           _aggregatedPool.add(item);
@@ -291,11 +311,15 @@ class FeedController extends GetxController {
 
   void _sortAggregatedPool() {
     final now = DateTime.now();
-    final dates = {
-      for (final item in _aggregatedPool)
-        item: parsePublishedDate(item.publishedAt, reference: now),
-    };
-    _aggregatedPool.sort((a, b) => dates[b]!.compareTo(dates[a]!));
+    for (final item in _aggregatedPool) {
+      _publishedDateCache.putIfAbsent(
+        item.id,
+        () => parsePublishedDate(item.publishedAt, reference: now),
+      );
+    }
+    _aggregatedPool.sort(
+      (a, b) => _publishedDateCache[b.id]!.compareTo(_publishedDateCache[a.id]!),
+    );
   }
 
   Future<List<VideoItem>> _fetchAuthorPage(String author, int page) async {

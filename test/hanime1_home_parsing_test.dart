@@ -265,6 +265,27 @@ void main() {
     expect(pageData.totalPages, 9);
   });
 
+  test('subscription HTTP errors are not reported as an empty feed', () async {
+    final dio = Dio()
+      ..interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (options, handler) => handler.resolve(
+            Response<String>(
+              requestOptions: options,
+              statusCode: 403,
+              data: '<html>Forbidden</html>',
+            ),
+          ),
+        ),
+      );
+
+    await expectLater(
+      Hanime1Source(dio: dio).fetchSubscriptionsData(),
+      throwsStateError,
+    );
+  });
+
+
   test('parses a user playlist page into playable video rows', () async {
     const html = '''
       <div class="playlist-flex-wrapper">

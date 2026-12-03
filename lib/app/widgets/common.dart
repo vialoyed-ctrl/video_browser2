@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../data/models/video_item.dart';
+import '../shared/widgets/state_placeholder_view.dart';
 
 /// 缩略图。
 ///
@@ -41,7 +42,8 @@ class VideoThumbnail extends StatelessWidget {
             if (url != null && url.isNotEmpty)
               CachedNetworkImage(
                 imageUrl: url,
-                memCacheWidth: (width * 2).toInt(),
+                memCacheWidth:
+                    (width * MediaQuery.devicePixelRatioOf(context)).round(),
                 fit: BoxFit.cover,
                 placeholder: (_, _) => _placeholder(context),
                 errorWidget: (_, _, _) => _placeholder(context),
@@ -50,25 +52,25 @@ class VideoThumbnail extends StatelessWidget {
               _placeholder(context),
             if (video.duration != null)
               Positioned(
-                right: 4,
-                bottom: 4,
+                right: 5,
+                bottom: 5,
                 child: DecoratedBox(
                   decoration: BoxDecoration(
                     // 时长角标压在缩略图上 —— 用「图片叠加」色族，
                     // 不跟随明暗（跟随的话浅色模式下会变成浅底浅字）。
-                    color: context.cImageScrim.withValues(alpha: 0.68),
-                    borderRadius: BorderRadius.circular(4),
+                    color: context.cImageScrim.withValues(alpha: 0.6),
+                    borderRadius: BorderRadius.circular(6),
                   ),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 5,
+                      horizontal: 6,
                       vertical: 2,
                     ),
                     child: Text(
                       Formatters.duration(video.duration),
                       style: TextStyle(
                         color: context.cOnImage,
-                        fontSize: 11,
+                        fontSize: 10.5,
                         fontWeight: FontWeight.w500,
                       ),
                     ),
@@ -321,30 +323,12 @@ class EmptyView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(32),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(icon, size: 44, color: scheme.outline),
-            const SizedBox(height: 14),
-            Text(
-              message,
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant),
-            ),
-            if (actionLabel != null && onAction != null) ...<Widget>[
-              const SizedBox(height: 18),
-              FilledButton.tonal(
-                onPressed: onAction,
-                child: Text(actionLabel!),
-              ),
-            ],
-          ],
-        ),
-      ),
+    return StatePlaceholderView(
+      icon: icon,
+      title: message,
+      actionLabel: actionLabel,
+      onAction: onAction,
+      isError: false,
     );
   }
 }
@@ -358,86 +342,13 @@ class ErrorView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(32),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(Icons.error_outline, size: 44, color: scheme.error),
-            const SizedBox(height: 14),
-            Text(
-              message,
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant),
-            ),
-            if (onRetry != null) ...<Widget>[
-              const SizedBox(height: 18),
-              FilledButton.tonal(onPressed: onRetry, child: const Text('重试')),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// 列表骨架屏，用于首屏加载。
-class SkeletonList extends StatelessWidget {
-  const SkeletonList({super.key, this.itemCount = 6});
-
-  final int itemCount;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return ListView.builder(
-      itemCount: itemCount,
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      itemBuilder: (_, _) => Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Container(
-              width: 148,
-              height: 84,
-              decoration: BoxDecoration(
-                color: scheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(10),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  _bar(scheme, widthFactor: 0.92),
-                  const SizedBox(height: 10),
-                  _bar(scheme, widthFactor: 0.5),
-                  const SizedBox(height: 10),
-                  _bar(scheme, widthFactor: 0.34),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _bar(ColorScheme scheme, {required double widthFactor}) {
-    return FractionallySizedBox(
-      alignment: Alignment.centerLeft,
-      widthFactor: widthFactor,
-      child: Container(
-        height: 12,
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(6),
-        ),
-      ),
+    return StatePlaceholderView(
+      icon: Icons.error_outline_rounded,
+      title: '加载失败',
+      subtitle: message,
+      actionLabel: onRetry != null ? '重试' : null,
+      onAction: onRetry,
+      isError: true,
     );
   }
 }

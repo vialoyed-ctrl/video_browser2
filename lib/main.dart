@@ -13,6 +13,7 @@ import 'app/data/sources/hanime1_source.dart';
 import 'app/data/sources/pornhub_source.dart';
 import 'app/data/sources/site91_source.dart';
 import 'app/data/sources/site91md_source.dart';
+import 'app/data/sources/taiav_source.dart';
 import 'app/data/sources/video_source.dart';
 import 'app/routes/app_pages.dart';
 import 'app/routes/app_routes.dart';
@@ -31,7 +32,6 @@ import 'app/widgets/app_toast.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await AppLogger.initialize();
-  await GridLayoutSettings.instance.init();
 
   // 杜绝 Release 模式下未捕获 UI 异常渲染全局灰屏方块 (RenderErrorBox)
   FlutterError.onError = (FlutterErrorDetails details) {
@@ -49,7 +49,19 @@ Future<void> main() async {
       details.exception,
       details.stack,
     );
-    return Container(color: Colors.black);
+    return const Material(
+      color: Color(0xFF0F0F13),
+      child: Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Icon(
+            Icons.broken_image_outlined,
+            color: Color(0xFFFA7298),
+            size: 40,
+          ),
+        ),
+      ),
+    );
   };
 
   PlatformDispatcher.instance.onError = (error, stack) {
@@ -79,9 +91,18 @@ Future<void> main() async {
   });
 
   // 精简内存占用：限制全局图片缓存数量与字节数，防止瀑布流无限滚动导致内存膨胀
-  PaintingBinding.instance.imageCache.maximumSize = 100;
+  PaintingBinding.instance.imageCache.maximumSize = 200;
   PaintingBinding.instance.imageCache.maximumSizeBytes =
-      40 * 1024 * 1024; // 40MB
+      64 * 1024 * 1024; // 64MB
+
+  // 并行初始化独立启动配置与认证服务，缩短首帧前串行阻塞。
+  final hanime1Auth = Hanime1AuthService();
+  final pornHubAuth = PornHubAuthService();
+  await Future.wait<void>(<Future<void>>[
+    GridLayoutSettings.instance.init(),
+    hanime1Auth.init(),
+    pornHubAuth.init(),
+  ]);
 
   // 注册在线内容源。
   //
@@ -90,8 +111,6 @@ Future<void> main() async {
   final site91 = Site91Source();
   SourceRegistry.register(site91);
 
-  final hanime1Auth = Hanime1AuthService();
-  await hanime1Auth.init();
   Get.put<Hanime1AuthService>(hanime1Auth, permanent: true);
 
   final hanime1 = Hanime1Source();
@@ -101,8 +120,6 @@ Future<void> main() async {
   //
   // 登录服务先于源注册就绪：源在发请求时要读 Cookie，若认证服务尚未 put 进容器，
   // 每次请求都会走 catch 分支退回未登录态（表现为「登录了却仍是游客视角」）。
-  final pornHubAuth = PornHubAuthService();
-  await pornHubAuth.init();
   Get.put<PornHubAuthService>(pornHubAuth, permanent: true);
 
   final pornHub = PornHubSource();
@@ -113,14 +130,18 @@ Future<void> main() async {
   final site91md = Site91MdSource();
   SourceRegistry.register(site91md);
 
+  final taiAv = TaiAvSource();
+  SourceRegistry.register(taiAv);
+
   Get.put<VideoSource>(SourceRegistry.defaultSource, permanent: true);
 
   final downloadService = DownloadService();
-  await downloadService.init();
-  Get.put<DownloadService>(downloadService, permanent: true);
-
   final userService = UserService();
-  await userService.init();
+  await Future.wait<void>(<Future<void>>[
+    downloadService.init(),
+    userService.init(),
+  ]);
+  Get.put<DownloadService>(downloadService, permanent: true);
   Get.put<UserService>(userService, permanent: true);
 
   // 域名变更的处理必须挂在 userService 就绪之后 —— 它要重写已保存条目里的旧域名 URL。
@@ -147,9 +168,11 @@ Future<void> main() async {
     }
   };
 
-  // 初始化视频预加载服务与本地极速代理引擎
-  await PreloadService.instance.init();
-  await HlsCacheProxy.instance.init();
+  // 并行初始化视频预加载服务与本地极速代理引擎
+  await Future.wait<void>(<Future<void>>[
+    PreloadService.instance.init(),
+    HlsCacheProxy.instance.init(),
+  ]);
 
   runApp(const VideoBrowserApp());
 

@@ -53,8 +53,13 @@ class AppDrawer extends StatelessWidget {
     // 主 isolate 被占满，最终触发 ANR。
     //
     // 91 菜单只在 `is91` / `is91md` 分支里消费 `homeCtrl`，非这两者时给 null 是安全的。
-    final homeCtrl = ((is91 || is91md) && Get.isRegistered<HomeController>())
-        ? Get.find<HomeController>()
+    final homeTag = is91md ? 'site91md' : 'site91';
+    final homeCtrl = (is91 || is91md)
+        ? (Get.isRegistered<HomeController>(tag: homeTag)
+              ? Get.find<HomeController>(tag: homeTag)
+              : (Get.isRegistered<HomeController>()
+                    ? Get.find<HomeController>()
+                    : null))
         : null;
     final primaryColor = theme.colorScheme.primary;
     // 抽屉底色跟随主题（原先在深色下写死 #14161A、浅色下写死白色，
@@ -69,32 +74,68 @@ class AppDrawer extends StatelessWidget {
             // 主题色“分类菜单”标题栏
             Container(
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              color: primaryColor,
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    primaryColor,
+                    theme.colorScheme.tertiary.withValues(alpha: 0.85),
+                  ],
+                ),
+              ),
               child: Row(
                 children: [
-                  Icon(
-                    isHanime
-                        ? Icons.movie_filter_rounded
-                        : (isPornHub
-                              ? Icons.play_circle_outline_rounded
-                              : (is91md
-                                    ? Icons.local_movies_rounded
-                                    : Icons.category_rounded)),
-                    color: theme.colorScheme.onPrimary,
-                    size: 20,
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    isHanime
-                        ? 'Hanime1 动漫菜单'
-                        : (isPornHub
-                              ? 'PornHub 账号'
-                              : (is91md ? '91麻豆 分类菜单' : '分类菜单')),
-                    style: TextStyle(
+                  Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(AppRadius.md),
+                    ),
+                    child: Icon(
+                      isHanime
+                          ? Icons.movie_filter_rounded
+                          : (isPornHub
+                                ? Icons.play_circle_outline_rounded
+                                : (is91md
+                                      ? Icons.local_movies_rounded
+                                      : Icons.category_rounded)),
                       color: theme.colorScheme.onPrimary,
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
+                      size: 20,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          isHanime
+                              ? 'Hanime1 动漫菜单'
+                              : (isPornHub
+                                    ? 'PornHub 账号'
+                                    : (is91md ? '91麻豆 分类菜单' : '分类菜单')),
+                          style: TextStyle(
+                            color: theme.colorScheme.onPrimary,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '播放仓库',
+                          style: TextStyle(
+                            color: theme.colorScheme.onPrimary.withValues(
+                              alpha: 0.8,
+                            ),
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ],
@@ -267,28 +308,37 @@ class AppDrawer extends StatelessWidget {
     required VoidCallback onTap,
   }) {
     final theme = Theme.of(context);
-    return ListTile(
-      dense: true,
-      visualDensity: const VisualDensity(horizontal: 0, vertical: -1),
-      leading: Icon(
-        icon,
-        size: 20,
-        color: isSelected
-            ? theme.colorScheme.primary
-            : theme.colorScheme.onSurface,
-      ),
-      title: Text(
-        title,
-        style: TextStyle(
-          fontSize: 14,
-          fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-          color: isSelected
-              ? theme.colorScheme.primary
-              : theme.colorScheme.onSurface,
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+      child: ListTile(
+        dense: true,
+        visualDensity: const VisualDensity(horizontal: 0, vertical: -1),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppRadius.md),
         ),
+        selectedTileColor: theme.colorScheme.primaryContainer.withValues(
+          alpha: 0.7,
+        ),
+        leading: Icon(
+          icon,
+          size: 20,
+          color: isSelected
+              ? theme.colorScheme.onPrimaryContainer
+              : theme.colorScheme.onSurfaceVariant,
+        ),
+        title: Text(
+          title,
+          style: TextStyle(
+            fontSize: 14,
+            fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
+            color: isSelected
+                ? theme.colorScheme.onPrimaryContainer
+                : theme.colorScheme.onSurface,
+          ),
+        ),
+        selected: isSelected,
+        onTap: onTap,
       ),
-      selected: isSelected,
-      onTap: onTap,
     );
   }
 
@@ -493,6 +543,8 @@ class AppDrawer extends StatelessWidget {
         return Icons.movie_outlined;
       case AppPlatform.pornHub:
         return Icons.play_circle_outline_rounded;
+      case AppPlatform.taiav:
+        return Icons.ondemand_video_rounded;
       case null:
         return Icons.swap_horiz_rounded;
     }
@@ -516,13 +568,13 @@ class AppDrawer extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Padding(
-            padding: const EdgeInsets.only(left: 2, bottom: 6),
+            padding: const EdgeInsets.only(left: 4, bottom: 8),
             child: Text(
               '内容版面',
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.bold,
-                color: theme.colorScheme.onSurfaceVariant,
+              style: theme.textTheme.labelSmall?.copyWith(
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.5,
+                color: theme.colorScheme.outline,
               ),
             ),
           ),
@@ -530,28 +582,26 @@ class AppDrawer extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.only(bottom: 6),
               child: InkWell(
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BorderRadius.circular(AppRadius.md),
                 onTap: () {
                   Navigator.of(context).pop();
                   rootCtrl?.switchTo(platform);
                 },
                 child: Container(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 9,
+                    horizontal: 12,
+                    vertical: 10,
                   ),
                   decoration: BoxDecoration(
                     color: platform == current
                         ? theme.colorScheme.primaryContainer
                         : theme.colorScheme.surfaceContainerHigh,
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: BorderRadius.circular(AppRadius.md),
                     border: Border.all(
                       color: platform == current
                           ? theme.colorScheme.primary
-                          : theme.colorScheme.outlineVariant.withValues(
-                              alpha: 0.4,
-                            ),
-                      width: platform == current ? 1.4 : 1,
+                          : context.cCardBorder,
+                      width: platform == current ? 1.2 : 0.8,
                     ),
                   ),
                   child: Row(

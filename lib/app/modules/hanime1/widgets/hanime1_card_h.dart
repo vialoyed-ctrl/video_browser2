@@ -101,7 +101,7 @@ class Hanime1CardH extends StatelessWidget {
         final cardWidth = constraints.maxWidth;
 
         return InkWell(
-          borderRadius: BorderRadius.circular(3),
+          borderRadius: BorderRadius.circular(10),
           onTap:
               onTap ??
               () {
@@ -130,7 +130,7 @@ class Hanime1CardH extends StatelessWidget {
               AspectRatio(
                 aspectRatio: 16 / 9,
                 child: ClipRRect(
-                  borderRadius: BorderRadius.circular(3),
+                  borderRadius: BorderRadius.circular(10),
                   child: ColoredBox(
                     color: context.cImagePlaceholder,
                     child: Stack(
@@ -402,6 +402,7 @@ class Hanime1VideoGridSliver extends StatelessWidget {
                     Expanded(
                       child: row * columns + column < items.length
                           ? Hanime1CardH(
+                              key: ValueKey(items[row * columns + column].id),
                               video: items[row * columns + column],
                               onTap: onTapItem == null
                                   ? null
@@ -598,6 +599,7 @@ class Hanime1PosterGridSliver extends StatelessWidget {
                     Expanded(
                       child: (row * columns + c) < items.length
                           ? Hanime1PosterCard(
+                              key: ValueKey(items[row * columns + c].id),
                               video: items[row * columns + c],
                               onTap: onTapItem == null
                                   ? null

@@ -89,6 +89,7 @@ class PlayerController extends GetxController {
   final RxBool subtitlesEnabled = false.obs;
   final RxString currentCaption = ''.obs;
   final RxBool isFullscreen = false.obs;
+  bool _enteredFullscreen = false;
   final Rx<BoxFit> videoFit = BoxFit.contain.obs;
   Timer? _hideTimer;
 
@@ -621,8 +622,30 @@ class PlayerController extends GetxController {
     }
   }
 
+  bool _dismissGestureHuds() {
+    final hadHud = showBrightnessHud.value || showVolumeHud.value;
+    _brightnessTimer?.cancel();
+    _brightnessTimer = null;
+    _volumeTimer?.cancel();
+    _volumeTimer = null;
+    if (showBrightnessHud.value) showBrightnessHud.value = false;
+    if (showVolumeHud.value) showVolumeHud.value = false;
+    return hadHud;
+  }
+
   void toggleControls() {
-    if (controlsLocked.value) return;
+    final dismissedHud = _dismissGestureHuds();
+    if (controlsLocked.value) {
+      if (dismissedHud && !showControls.value) {
+        showControls.value = true;
+      }
+      return;
+    }
+    if (dismissedHud) {
+      showControls.value = true;
+      _startHideControlsTimer();
+      return;
+    }
     showControls.value = !showControls.value;
     if (showControls.value) {
       _startHideControlsTimer();
@@ -673,6 +696,7 @@ class PlayerController extends GetxController {
   final RxInt videoRotation = 0.obs;
 
   Future<void> enterFullscreen() async {
+    _enteredFullscreen = true;
     isFullscreen.value = true;
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
 
@@ -698,10 +722,11 @@ class PlayerController extends GetxController {
   }
 
   Future<void> exitFullscreen() async {
+    _enteredFullscreen = false;
     isFullscreen.value = false;
     await SystemChrome.setPreferredOrientations([]);
     await SystemChrome.setEnabledSystemUIMode(
-      SystemUiMode.manual,
+      SystemUiMode.edgeToEdge,
       overlays: SystemUiOverlay.values,
     );
   }
@@ -740,8 +765,13 @@ class PlayerController extends GetxController {
       // 界面上的 brightness 值已更新，静默降级是正确设计。
     }
 
-    showControls.value = false;
-    _hideTimer?.cancel();
+    _volumeTimer?.cancel();
+    _volumeTimer = null;
+    if (showVolumeHud.value) showVolumeHud.value = false;
+    if (!controlsLocked.value) {
+      showControls.value = false;
+      _hideTimer?.cancel();
+    }
     showBrightnessHud.value = true;
     _brightnessTimer?.cancel();
     _brightnessTimer = Timer(const Duration(milliseconds: 1500), () {
@@ -794,8 +824,13 @@ class PlayerController extends GetxController {
       _flushGestureVolume();
     });
 
-    showControls.value = false;
-    _hideTimer?.cancel();
+    _brightnessTimer?.cancel();
+    _brightnessTimer = null;
+    if (showBrightnessHud.value) showBrightnessHud.value = false;
+    if (!controlsLocked.value) {
+      showControls.value = false;
+      _hideTimer?.cancel();
+    }
     showVolumeHud.value = true;
     _volumeTimer?.cancel();
     _volumeTimer = Timer(const Duration(milliseconds: 1500), () {
@@ -833,6 +868,7 @@ class PlayerController extends GetxController {
     _liveSeekActive = true;
     _lastScrubSeekDispatchedAt = null;
     _startNativeScrubbing();
+    _dismissGestureHuds();
     _hideTimer?.cancel();
     showControls.value = false;
     AppLogger.i('Player', '👉 开始横向滑动 Seek (起点: $_seekStartPosition)');
@@ -1875,7 +1911,8 @@ class PlayerController extends GetxController {
   ) async {
     try {
       final detail = await source.waitForDetailEnrichment(targetUrl);
-      if (detail == null ||
+      if (isClosed ||
+          detail == null ||
           generation != _videoSwitchGeneration ||
           video.value?.id != owner.id) {
         return;
@@ -1915,7 +1952,9 @@ class PlayerController extends GetxController {
       final source = Get.find<VideoSource>();
       if (source is! Hanime1Source) return;
       final related = await source.fetchRelatedVideos(targetUrl);
-      if (generation != _videoSwitchGeneration || video.value?.id != owner.id) {
+      if (isClosed ||
+          generation != _videoSwitchGeneration ||
+          video.value?.id != owner.id) {
         return;
       }
       relatedVideos.assignAll(related);
@@ -1936,7 +1975,7 @@ class PlayerController extends GetxController {
     _firstPlaybackPositionLogged = false;
     VideoPlayerController? openingController;
     try {
-      if (generation != _videoSwitchGeneration) return;
+      if (isClosed || generation != _videoSwitchGeneration) return;
       error.value = null;
       duration.value = Duration.zero;
       buffered.value = Duration.zero;
@@ -1975,7 +2014,7 @@ class PlayerController extends GetxController {
       // getPlayableUrl may perform asynchronous filesystem work. A rapid item
       // switch during that await must not let this stale open dispose the new
       // video's controller below.
-      if (generation != _videoSwitchGeneration) return;
+      if (isClosed || generation != _videoSwitchGeneration) return;
 
       AppLogger.i(
         'Player',
@@ -1983,7 +2022,7 @@ class PlayerController extends GetxController {
       );
 
       await _disposeCurrentPlayer();
-      if (generation != _videoSwitchGeneration) return;
+      if (isClosed || generation != _videoSwitchGeneration) return;
 
       final controller = PlayerService.instance.createController(
         playUrl,
@@ -1996,7 +2035,8 @@ class PlayerController extends GetxController {
       controller.addListener(_onPlayerValueChanged);
 
       await controller.initialize();
-      if (_videoPlayerController != controller ||
+      if (isClosed ||
+          _videoPlayerController != controller ||
           generation != _videoSwitchGeneration) {
         await controller.dispose();
         return;
@@ -2349,23 +2389,30 @@ class PlayerController extends GetxController {
             .catchError((Object _) {}),
       );
     }
-    WakelockPlus.disable().ignore();
-    try {
-      unawaited(
-        ScreenBrightness().resetApplicationScreenBrightness().catchError(
-          (Object _) {},
-        ),
-      );
-    } catch (_) {
-      // 平台能力：恢复系统亮度失败不应阻断页面关闭。
+    if (_activeControllers.isEmpty) {
+      WakelockPlus.disable().ignore();
+      try {
+        unawaited(
+          ScreenBrightness().resetApplicationScreenBrightness().catchError(
+            (Object _) {},
+          ),
+        );
+      } catch (_) {
+        // 平台能力：恢复系统亮度失败不应阻断页面关闭。
+      }
     }
     unawaited(_disposeCurrentPlayer());
-    PlayerService.instance.clearPreplay();
-    SystemChrome.setPreferredOrientations([]);
-    SystemChrome.setEnabledSystemUIMode(
-      SystemUiMode.edgeToEdge,
-      overlays: SystemUiOverlay.values,
-    );
+    if (_activeControllers.isEmpty) {
+      PlayerService.instance.clearPreplay();
+      if (_enteredFullscreen) {
+        _enteredFullscreen = false;
+        SystemChrome.setPreferredOrientations([]);
+        SystemChrome.setEnabledSystemUIMode(
+          SystemUiMode.edgeToEdge,
+          overlays: SystemUiOverlay.values,
+        );
+      }
+    }
     super.onClose();
   }
 }

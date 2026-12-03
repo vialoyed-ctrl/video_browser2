@@ -54,21 +54,23 @@ import 'dart:ui' as ui;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
-
-import '../../../widgets/pull_to_next_page.dart';
+import 'package:flutter/rendering.dart';
 
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 
 import '../../../core/app_theme.dart';
+import '../../../core/responsive_utils.dart';
 import '../../../data/models/hanime1_models.dart';
 import '../../../data/models/video_item.dart';
 import '../../../routes/app_navigator.dart';
 import '../../../services/hanime1_auth_service.dart';
+import '../../../shared/widgets/shimmer_skeleton.dart';
 import '../../../widgets/app_toast.dart';
 import '../hanime1_controller.dart';
 import '../widgets/hanime1_card_h.dart';
 import '../widgets/hanime1_pagination.dart';
+import 'hanime1_web_login_view.dart';
 
 class Hanime1ProfileTab extends StatefulWidget {
   const Hanime1ProfileTab({super.key, required this.onSwitchTo91});
@@ -164,14 +166,47 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
 
   /// 0 = 首頁（4 个横排总览）；1..4 = 对应的单个横排；5/6 = 创作者分页。
   int _activeTab = 0;
+  final ScrollController _scrollCtrl = ScrollController();
 
   @override
   void initState() {
     super.initState();
-    // IndexedStack 会让本 Tab 只构建一次，所以不能只靠 switchTab 触发。
+    _scrollCtrl.addListener(_onScroll);
+    // 仅在冷启动直接处于「我的」Tab 时主动拉取，避免 IndexedStack 在 Tab 0 抢跑。
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      Hanime1Controller.to.loadUserProfile();
+      final ctrl = Hanime1Controller.to;
+      if (ctrl.currentTabIndex.value == 3) {
+        ctrl.loadUserProfile();
+      }
     });
+  }
+
+  void _onScroll() {
+    if (!_scrollCtrl.hasClients) return;
+    final key = _tabKeyAt(_activeTab);
+    if (key.isEmpty) return;
+    final ctrl = Hanime1Controller.to;
+    final tabPage = ctrl.userTabPages[key];
+    if (tabPage == null ||
+        !tabPage.hasMore ||
+        ctrl.loadingUserTab.value.isNotEmpty ||
+        ctrl.loadingMoreUserTab.value.isNotEmpty) {
+      return;
+    }
+    final pos = _scrollCtrl.position;
+    if (pos.hasContentDimensions &&
+        pos.maxScrollExtent > 0 &&
+        pos.pixels >= pos.maxScrollExtent - 800) {
+      ctrl.loadMoreUserTab(key);
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollCtrl
+      ..removeListener(_onScroll)
+      ..dispose();
+    super.dispose();
   }
 
   @override
@@ -188,53 +223,57 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
         backgroundColor: context.cSurface,
         onRefresh: () async {
           // 官网每个 Tab 是独立分页、各自刷新，所以下拉时只刷当前那一个；
-          // 首頁是总览，刷的是整页资料。
+          // 若主资料尚未加载（如 UID 缺失恢复中），先刷新整页资料再刷子分页。
           final key = _tabKeyAt(_activeTab);
-          if (key.isEmpty) {
+          if (key.isEmpty || ctrl.userProfile.value == null) {
             await ctrl.loadUserProfile(force: true);
-          } else {
+          }
+          if (key.isNotEmpty && ctrl.userProfile.value != null) {
             await ctrl.loadUserTab(key, force: true);
           }
         },
-        child: Obx(() {
-          final loggedIn = auth.isLoggedIn.value;
-          final profile = ctrl.userProfile.value;
-
-          return PullToNextPage(
-            hasNext: ctrl.userTabPages[_tabKeyAt(_activeTab)]?.hasMore ?? false,
-            isLoading:
-                ctrl.loadingUserTab.value.isNotEmpty ||
-                ctrl.loadingMoreUserTab.value.isNotEmpty,
-            resetPosition: false,
-            onNext: () => ctrl.loadMoreUserTab(_tabKeyAt(_activeTab)),
-            child: CustomScrollView(
-              physics: const AlwaysScrollableScrollPhysics(
-                parent: BouncingScrollPhysics(),
-              ),
-              slivers: <Widget>[
-                // 头部（头像模糊背景 + 资料区 + Tab 条）
-                SliverToBoxAdapter(
-                  child: _buildHeader(
-                    context,
-                    loggedIn: loggedIn,
-                    profile: profile,
-                  ),
-                ),
-
-                // 内容区
-                ..._buildContentSlivers(
-                  context,
-                  ctrl: ctrl,
-                  profile: profile,
-                  loggedIn: loggedIn,
-                ),
-
-                const SliverToBoxAdapter(child: SizedBox(height: 28)),
-              ],
-            ),
-          );
-        }),
+        child: _buildScrollBody(context, auth, ctrl),
       ),
+    );
+  }
+
+  Widget _buildScrollBody(
+    BuildContext context,
+    Hanime1AuthService auth,
+    Hanime1Controller ctrl,
+  ) {
+    return CustomScrollView(
+      controller: _scrollCtrl,
+      scrollCacheExtent: const ScrollCacheExtent.pixels(300),
+      physics: const AlwaysScrollableScrollPhysics(
+        parent: BouncingScrollPhysics(),
+      ),
+      slivers: <Widget>[
+        // 头部（头像模糊背景 + 资料区 + Tab 条）：仅监听登录态与主资料，不被子分页刷新牵连重建
+        SliverToBoxAdapter(
+          child: Obx(
+            () => _buildHeader(
+              context,
+              loggedIn: auth.isLoggedIn.value,
+              profile: ctrl.userProfile.value,
+            ),
+          ),
+        ),
+
+        // 内容区：独立监听分页状态
+        Obx(
+          () => SliverMainAxisGroup(
+            slivers: _buildContentSlivers(
+              context,
+              ctrl: ctrl,
+              profile: ctrl.userProfile.value,
+              loggedIn: auth.isLoggedIn.value,
+            ),
+          ),
+        ),
+
+        const SliverToBoxAdapter(child: SizedBox(height: 28)),
+      ],
     );
   }
 
@@ -555,6 +594,9 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
       return;
     }
     setState(() => _activeTab = index);
+    if (_scrollCtrl.hasClients && _scrollCtrl.offset > 0) {
+      _scrollCtrl.jumpTo(0);
+    }
 
     // 官网点 Tab 是跳独立分页（每页 60 条），首屏那 12 条只是预览 ——
     // 所以切进来要真的去抓这一页，否则用户永远只看到 12 条。
@@ -581,18 +623,8 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
     if (ctrl.isLoadingProfile.value && profile == null) {
       return <Widget>[
         SliverToBoxAdapter(
-          child: Padding(
-            padding: EdgeInsets.symmetric(vertical: 48),
-            child: Center(
-              child: SizedBox(
-                width: 26,
-                height: 26,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: context.cTextSub,
-                ),
-              ),
-            ),
+          child: ShimmerVideoGrid(
+            crossAxisCount: ResponsiveLayout.isWideScreen(context) ? 4 : 2,
           ),
         ),
       ];
@@ -607,10 +639,22 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
               _buildHint(err),
               Padding(
                 padding: const EdgeInsets.only(bottom: 24),
-                child: _buildPill(
-                  label: '重試',
-                  filled: true,
-                  onTap: () => ctrl.loadUserProfile(force: true),
+                child: Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
+                  children: <Widget>[
+                    _buildPill(
+                      label: '重試',
+                      filled: true,
+                      onTap: () => ctrl.loadUserProfile(force: true),
+                    ),
+                    _buildPill(
+                      label: '重新登入',
+                      filled: false,
+                      onTap: () => _showLoginSheet(context),
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -872,10 +916,28 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
               ),
             ),
             const SizedBox(height: 12),
-            _sheetRow('暱稱', auth.username.value),
-            _sheetRow('UID', auth.userId.value),
-            _sheetRow('電郵', auth.userEmail.value),
+            Obx(
+              () => Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  _sheetRow('暱稱', auth.username.value),
+                  _sheetRow('UID', auth.userId.value),
+                  _sheetRow('電郵', auth.userEmail.value),
+                ],
+              ),
+            ),
             Divider(height: 20, color: context.cBorder),
+            ListTile(
+              leading: Icon(Icons.refresh_rounded, color: context.cTextSub),
+              title: Text(
+                '重新登入 / 刷新會話',
+                style: TextStyle(fontSize: 14, color: context.cTextMain),
+              ),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                _showLoginSheet(context);
+              },
+            ),
             ListTile(
               leading: Icon(Icons.swap_horiz_rounded, color: context.cTextSub),
               title: Text(
@@ -932,13 +994,15 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
     );
   }
 
-  /// 未登入时的登入入口。
+  /// 未登入时的登入入口（支援網頁驗證碼/Google 登入與 Cookie 匯入）。
   void _showLoginSheet(BuildContext context) {
     final emailCtrl = TextEditingController(
       text: Hanime1AuthService.to.userEmail.value,
     );
     final pwdCtrl = TextEditingController();
+    final cookieCtrl = TextEditingController();
     final busy = false.obs;
+    final showCookieImport = false.obs;
     final errMsg = ''.obs;
 
     showModalBottomSheet<void>(
@@ -970,23 +1034,68 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
               ),
               const SizedBox(height: 6),
               Text(
-                '登入後可同步訂閱、觀看紀錄與收藏。',
+                '請用官網電郵登入並完成 hCaptcha 驗證。Google 登入會開啟系統瀏覽器。',
                 style: TextStyle(fontSize: 12, color: context.cTextSub),
               ),
               const SizedBox(height: 14),
+              SizedBox(
+                width: double.infinity,
+                child: _buildPill(
+                  label: busy.value ? '驗證會話中…' : '網頁登入',
+                  filled: true,
+                  onTap: () async {
+                    if (busy.value) return;
+                    final email = emailCtrl.text.trim();
+                    final pwd = pwdCtrl.text.trim();
+                    errMsg.value = '';
+                    final ok = await Navigator.of(ctx).push<bool>(
+                      MaterialPageRoute<bool>(
+                        builder: (_) => Hanime1WebLoginView(
+                          initialEmail: email,
+                          initialPassword: pwd,
+                          verifyPage: (html) => Hanime1Controller.to
+                              .loginFromBrowserAndRefresh(html, email: email),
+                        ),
+                      ),
+                    );
+                    if (ok == true) {
+                      if (ctx.mounted) Navigator.of(ctx).pop();
+                      AppToast.show(
+                        '登入成功：${Hanime1AuthService.to.username.value}',
+                      );
+                      final key = _tabKeyAt(_activeTab);
+                      if (key.isNotEmpty) {
+                        Hanime1Controller.to.loadUserTab(key, force: true);
+                      }
+                    }
+                  },
+                ),
+              ),
+              const SizedBox(height: 12),
               TextField(
                 controller: emailCtrl,
                 keyboardType: TextInputType.emailAddress,
                 style: TextStyle(fontSize: 14, color: context.cTextMain),
-                decoration: _inputDecoration('電郵地址'),
+                decoration: _inputDecoration('電郵地址（選填，用於網頁自動填入）'),
               ),
               const SizedBox(height: 10),
               TextField(
                 controller: pwdCtrl,
                 obscureText: true,
                 style: TextStyle(fontSize: 14, color: context.cTextMain),
-                decoration: _inputDecoration('密碼'),
+                decoration: _inputDecoration('密碼（選填，用於網頁自動填入）'),
               ),
+              if (showCookieImport.value) ...<Widget>[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: cookieCtrl,
+                  maxLines: 3,
+                  style: TextStyle(fontSize: 12, color: context.cTextMain),
+                  decoration: _inputDecoration(
+                    '貼上瀏覽器 Cookie（含 hanime1_session=...）',
+                  ),
+                ),
+              ],
               if (errMsg.value.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 10),
                 Text(
@@ -994,44 +1103,64 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
                   style: TextStyle(fontSize: 12, color: context.cAccent),
                 ),
               ],
-              const SizedBox(height: 16),
-              SizedBox(
-                width: double.infinity,
-                child: _buildPill(
-                  label: busy.value ? '登入中…' : '登入',
-                  filled: true,
-                  onTap: () async {
-                    if (busy.value) return;
-                    final email = emailCtrl.text.trim();
-                    final pwd = pwdCtrl.text.trim();
-                    if (email.isEmpty || pwd.isEmpty) {
-                      errMsg.value = '請輸入電郵與密碼';
-                      return;
-                    }
-                    busy.value = true;
-                    errMsg.value = '';
-                    final ok = await Hanime1AuthService.to.login(email, pwd);
-                    busy.value = false;
-                    if (ok) {
-                      if (ctx.mounted) Navigator.of(ctx).pop();
-                      AppToast.show(
-                        '登入成功：${Hanime1AuthService.to.username.value}',
-                      );
-                      Hanime1Controller.to
-                        ..loadSubscriptions()
-                        ..loadUserProfile(force: true)
-                        ..loadHomeData();
-                    } else {
-                      errMsg.value = '登入失敗，請檢查帳號密碼或網路';
-                    }
-                  },
-                ),
+              const SizedBox(height: 12),
+              Row(
+                children: <Widget>[
+                  TextButton(
+                    onPressed: () {
+                      showCookieImport.value = !showCookieImport.value;
+                      errMsg.value = '';
+                    },
+                    child: Text(
+                      showCookieImport.value ? '收起 Cookie 匯入' : '手動匯入 Cookie',
+                      style: TextStyle(fontSize: 12, color: context.cTextSub),
+                    ),
+                  ),
+                  const Spacer(),
+                  if (showCookieImport.value)
+                    _buildPill(
+                      label: busy.value ? '驗證中…' : '匯入登入',
+                      filled: false,
+                      onTap: () async {
+                        if (busy.value) return;
+                        final raw = cookieCtrl.text.trim();
+                        if (raw.isEmpty) {
+                          errMsg.value = '請貼上 Cookie 字串';
+                          return;
+                        }
+                        busy.value = true;
+                        errMsg.value = '';
+                        final ok = await Hanime1Controller.to
+                            .loginWithCookiesAndRefresh(
+                              raw,
+                              email: emailCtrl.text.trim(),
+                            );
+                        busy.value = false;
+                        if (ok) {
+                          if (ctx.mounted) Navigator.of(ctx).pop();
+                          AppToast.show(
+                            '登入成功：${Hanime1AuthService.to.username.value}',
+                          );
+                          final key = _tabKeyAt(_activeTab);
+                          if (key.isNotEmpty) {
+                            Hanime1Controller.to.loadUserTab(key, force: true);
+                          }
+                        } else {
+                          errMsg.value = 'Cookie 無效或已過期';
+                        }
+                      },
+                    ),
+                ],
               ),
             ],
           ),
         ),
       ),
-    );
+    ).whenComplete(() {
+      emailCtrl.dispose();
+      pwdCtrl.dispose();
+      cookieCtrl.dispose();
+    });
   }
 
   InputDecoration _inputDecoration(String hint) {
@@ -1062,6 +1191,11 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
 class _BlurredAvatarBackdrop extends StatelessWidget {
   const _BlurredAvatarBackdrop({required this.url});
 
+  static final ui.ImageFilter _blurFilter = ui.ImageFilter.blur(
+    sigmaX: 25,
+    sigmaY: 25,
+  );
+
   final String url;
 
   @override
@@ -1070,51 +1204,52 @@ class _BlurredAvatarBackdrop extends StatelessWidget {
       return const ColoredBox(color: Color(0xFF000000));
     }
 
-    return LayoutBuilder(
-      builder: (ctx, c) {
-        final h = c.maxHeight.isFinite && c.maxHeight > 20
-            ? c.maxHeight
-            : 240.0;
-        // mask: transparent 0 → black 5px → black (100%-5px) → transparent 100%
-        final stops = <double>[
-          0,
-          (5 / h).clamp(0.0, 1.0),
-          ((h - 5) / h).clamp(0.0, 1.0),
-          1,
-        ];
+    return RepaintBoundary(
+      child: LayoutBuilder(
+        builder: (ctx, c) {
+          final h = c.maxHeight.isFinite && c.maxHeight > 20
+              ? c.maxHeight
+              : 240.0;
+          // mask: transparent 0 → black 5px → black (100%-5px) → transparent 100%
+          final stops = <double>[
+            0,
+            (5 / h).clamp(0.0, 1.0),
+            ((h - 5) / h).clamp(0.0, 1.0),
+            1,
+          ];
 
-        return ShaderMask(
-          blendMode: BlendMode.dstIn,
-          shaderCallback: (rect) => LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: const <Color>[
-              Colors.transparent,
-              Colors.black,
-              Colors.black,
-              Colors.transparent,
-            ],
-            stops: stops,
-          ).createShader(rect),
-          child: Stack(
-            fit: StackFit.expand,
-            children: <Widget>[
-              Transform.scale(
-                scale: 1.1, // transform: scale(1.1)
-                child: ImageFiltered(
-                  imageFilter: ui.ImageFilter.blur(sigmaX: 25, sigmaY: 25),
-                  child: CachedNetworkImage(
-                    imageUrl: url,
-                    fit: BoxFit.cover,
-                    memCacheWidth: 240,
-                    httpHeaders: const {'Referer': 'https://hanime1.me/'},
-                    placeholder: (_, _) =>
-                        const ColoredBox(color: Color(0xFF000000)),
-                    errorWidget: (_, _, _) =>
-                        const ColoredBox(color: Color(0xFF000000)),
+          return ShaderMask(
+            blendMode: BlendMode.dstIn,
+            shaderCallback: (rect) => LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: const <Color>[
+                Colors.transparent,
+                Colors.black,
+                Colors.black,
+                Colors.transparent,
+              ],
+              stops: stops,
+            ).createShader(rect),
+            child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                Transform.scale(
+                  scale: 1.1, // transform: scale(1.1)
+                  child: ImageFiltered(
+                    imageFilter: _blurFilter,
+                    child: CachedNetworkImage(
+                      imageUrl: url,
+                      fit: BoxFit.cover,
+                      memCacheWidth: 240,
+                      httpHeaders: const {'Referer': 'https://hanime1.me/'},
+                      placeholder: (_, _) =>
+                          const ColoredBox(color: Color(0xFF000000)),
+                      errorWidget: (_, _, _) =>
+                          const ColoredBox(color: Color(0xFF000000)),
+                    ),
                   ),
                 ),
-              ),
               // 压暗层：原来是一层固定 50% 黑（对应官网 `brightness(.5)`）。
               // 但头像本身若是浅色（默认头像就是浅灰），50% 之后仍是中灰 ——
               // 白字压在中灰上对比度不足，实测就是「头部文字看不清」。
@@ -1137,6 +1272,7 @@ class _BlurredAvatarBackdrop extends StatelessWidget {
           ),
         );
       },
+      ),
     );
   }
 }

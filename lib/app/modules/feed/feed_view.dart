@@ -28,7 +28,6 @@ class FeedView extends StatelessWidget {
         ? Get.find<FeedController>()
         : Get.put(FeedController());
     final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
 
     return Scaffold(
       appBar: AppBar(
@@ -121,7 +120,7 @@ class FeedView extends StatelessWidget {
         return Column(
           children: [
             // 顶部横向滚动 UP 主筛选栏
-            _buildAuthorFilterBar(context, controller, isDark),
+            _buildAuthorFilterBar(context, controller),
 
             // 主体视频展示区（支持下拉刷新与每页 24 项分页）
             Expanded(
@@ -172,7 +171,7 @@ class FeedView extends StatelessWidget {
                       slivers: [
                         // 动态视频智能自适应网格（2~5 列）
                         VideoGridSliver(
-                          items: controller.displayVideos.toList(),
+                          items: controller.displayVideos,
                           availableWidth: MediaQuery.sizeOf(context).width,
                           padding: const EdgeInsets.all(6),
                           itemBuilder: (context, video) {
@@ -204,7 +203,6 @@ class FeedView extends StatelessWidget {
   Widget _buildAuthorFilterBar(
     BuildContext context,
     FeedController controller,
-    bool isDark,
   ) {
     final theme = Theme.of(context);
 
@@ -459,7 +457,7 @@ class FeedView extends StatelessWidget {
           ),
         ],
       ),
-    );
+    ).whenComplete(textCtrl.dispose);
   }
 
   void _enqueue(VideoItem video) {

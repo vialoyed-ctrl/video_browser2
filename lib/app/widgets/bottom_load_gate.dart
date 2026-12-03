@@ -8,10 +8,12 @@ class BottomLoadGate extends StatefulWidget {
     required this.enabled,
     required this.onNext,
     required this.child,
+    this.prefetchExtent = 480.0,
   });
   final bool enabled;
   final VoidCallback? onNext;
   final Widget child;
+  final double prefetchExtent;
   @override
   State<BottomLoadGate> createState() => _BottomLoadGateState();
 }
@@ -32,13 +34,18 @@ class _BottomLoadGateState extends State<BottomLoadGate> {
 
   void _scroll() {
     final p = _position;
-    if (p == null || !p.hasContentDimensions) return;
-    if (p.pixels < p.maxScrollExtent - 80) _triggeredExtent = null;
+    if (p == null || !p.hasContentDimensions || p.maxScrollExtent <= 0) return;
+    final threshold = (p.maxScrollExtent - widget.prefetchExtent).clamp(
+      0.0,
+      p.maxScrollExtent,
+    );
+    if (p.pixels < threshold - 80) _triggeredExtent = null;
     if (!widget.enabled ||
         _scheduled ||
         widget.onNext == null ||
         p.userScrollDirection != ScrollDirection.reverse ||
-        p.pixels < p.maxScrollExtent ||
+        p.pixels <= 0 ||
+        p.pixels < threshold ||
         _triggeredExtent == p.maxScrollExtent) {
       return;
     }

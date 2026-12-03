@@ -124,17 +124,12 @@ class _Hanime1HeroCardState extends State<Hanime1HeroCard> {
     return Container(
       margin: const EdgeInsets.fromLTRB(14, 8, 14, 16),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(14),
-        boxShadow: [
-          BoxShadow(
-            color: context.cImageScrim.withValues(alpha: 0.22),
-            blurRadius: 12,
-            offset: const Offset(0, 4),
-          ),
-        ],
+        borderRadius: BorderRadius.circular(AppRadius.lg),
+        border: Border.all(color: context.cCardBorder, width: 0.8),
+        boxShadow: context.cCardShadow,
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(AppRadius.lg),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -237,13 +232,13 @@ class _Hanime1HeroCardState extends State<Hanime1HeroCard> {
         // 主操作：强调色实心按钮
         Expanded(
           child: InkWell(
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: BorderRadius.circular(AppRadius.md),
             onTap: () => AppNavigator.toPlayer(widget.hero.toVideoItem()),
             child: Container(
-              padding: const EdgeInsets.symmetric(vertical: 9),
+              padding: const EdgeInsets.symmetric(vertical: 10),
               decoration: BoxDecoration(
                 color: context.cAccent,
-                borderRadius: BorderRadius.circular(6),
+                borderRadius: BorderRadius.circular(AppRadius.md),
               ),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -258,7 +253,7 @@ class _Hanime1HeroCardState extends State<Hanime1HeroCard> {
                     '播放',
                     style: TextStyle(
                       color: context.scheme.onPrimary,
-                      fontWeight: FontWeight.bold,
+                      fontWeight: FontWeight.w700,
                       fontSize: 14,
                     ),
                   ),
@@ -271,14 +266,14 @@ class _Hanime1HeroCardState extends State<Hanime1HeroCard> {
         // 次操作：次级面 + 描边
         Expanded(
           child: InkWell(
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: BorderRadius.circular(AppRadius.md),
             onTap: () => AppNavigator.toPlayer(widget.hero.toVideoItem()),
             child: Container(
-              padding: const EdgeInsets.symmetric(vertical: 9),
+              padding: const EdgeInsets.symmetric(vertical: 10),
               decoration: BoxDecoration(
                 color: context.cSurfaceAlt,
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(color: context.cBorder, width: 0.8),
+                borderRadius: BorderRadius.circular(AppRadius.md),
+                border: Border.all(color: context.cCardBorder, width: 0.8),
               ),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
