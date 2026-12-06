@@ -169,20 +169,13 @@ void main() {
 
         expect(second.summary, first.summary);
         expect(stopwatch.elapsed, lessThan(const Duration(seconds: 1)));
-        await adapter.refreshStarted.future.timeout(const Duration(seconds: 1));
-        expect(
-          adapter.searchRequests,
-          3,
-        ); // only the background refresh hit web
+        expect(adapter.searchRequests, 2); // Fresh entries do not revalidate.
 
         final third = await source
             .search(query: query, page: 1)
             .timeout(const Duration(seconds: 1));
         expect(third.summary, first.summary);
-        expect(
-          adapter.searchRequests,
-          3,
-        ); // another cache read reuses the pending background refresh
+        expect(adapter.searchRequests, 2);
       } finally {
         if (!adapter.releaseRefresh.isCompleted) {
           adapter.releaseRefresh.complete();

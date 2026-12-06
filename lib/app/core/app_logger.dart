@@ -108,18 +108,23 @@ class AppLogger {
       _logFile = file;
       if (!await file.exists()) return;
 
-      final lines = await file.readAsLines();
-      for (final line in lines.skip(
-        (lines.length - _maxLogs).clamp(0, lines.length),
-      )) {
+      final bytes = await file.readAsBytes();
+      final decoded = utf8.decode(bytes, allowMalformed: true);
+      final lines = decoded.split(RegExp(r'\r?\n'));
+      final start = (lines.length - _maxLogs).clamp(0, lines.length);
+      for (final line in lines.skip(start)) {
+        if (line.isEmpty) continue;
         try {
-          final decoded = jsonDecode(line);
-          if (decoded is Map<String, dynamic>) {
-            _addToHistory(LogEntry.fromJson(decoded));
+          final jsonObj = jsonDecode(line);
+          if (jsonObj is Map<String, dynamic>) {
+            _addToHistory(LogEntry.fromJson(jsonObj));
           }
         } catch (_) {
           // A torn final line after an abrupt shutdown should not hide older logs.
         }
+      }
+      if (decoded.contains('\uFFFD')) {
+        unawaited(_rewriteSanitizedHistory(file));
       }
       logCountNotifier.value++;
     } catch (error) {
@@ -162,9 +167,7 @@ class AppLogger {
     _persist(entry);
 
     // Keep Android logcat capture and the in-app viewer consistent.
-    // ignore: avoid_print
-    print('[91DL] ${entry.format()}');
-    debugPrint('[91DL]${entry.format()}');
+    debugPrint('[91DL] ${entry.format()}');
   }
 
   static String _sanitize(String value) => value
@@ -196,10 +199,18 @@ class AppLogger {
         });
   }
 
+  static Future<void> _rewriteSanitizedHistory(File file) async {
+    try {
+      final retained = _history.map((e) => jsonEncode(e.toJson())).join('\n');
+      await file.writeAsString(retained.isEmpty ? '' : '$retained\n');
+    } catch (_) {}
+  }
+
   static Future<void> _trimFile(File file) async {
-    final lines = await file.readAsLines();
+    final bytes = await file.readAsBytes();
+    final lines = utf8.decode(bytes, allowMalformed: true).split(RegExp(r'\r?\n'));
     final keepFrom = lines.length ~/ 2;
-    final retained = lines.skip(keepFrom).join('\n');
+    final retained = lines.skip(keepFrom).where((l) => l.isNotEmpty).join('\n');
     await file.writeAsString(retained.isEmpty ? '' : '$retained\n');
   }
 

@@ -103,10 +103,11 @@ class PornHubSearchController extends ChangeNotifier {
   void selectSuggestion(PornHubLinkItem suggestion) {
     if (_disposed) return;
     _path = suggestion.path;
-    _keyword = Uri.parse(_path).queryParameters['search'] ?? suggestion.name;
+    _keyword = Uri.tryParse(_path)?.queryParameters['search'] ?? suggestion.name;
   }
 
   void _change(VoidCallback update) {
+    if (_disposed) return;
     update();
     notifyListeners();
   }

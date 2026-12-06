@@ -187,7 +187,7 @@ final class Media3PlaybackCache {
       return lhs.lastTouchTimestamp < rhs.lastTouchTimestamp ? -1 : 1;
     }
 
-    synchronized void setMaxBytes(Cache cache, long value) {
+    void setMaxBytes(Cache cache, long value) {
       maxBytes = value;
       evictToLimit(cache);
     }
@@ -228,8 +228,22 @@ final class Media3PlaybackCache {
       return true;
     }
 
-    synchronized void evictToLimit(Cache cache) {
-      evict(cache, 0);
+    void evictToLimit(Cache cache) {
+      while (true) {
+        CacheSpan oldest;
+        synchronized (this) {
+          if (currentSize <= maxBytes || leastRecentlyUsed.isEmpty()) {
+            return;
+          }
+          oldest = leastRecentlyUsed.first();
+        }
+        cache.removeSpan(oldest);
+        synchronized (this) {
+          if (leastRecentlyUsed.contains(oldest)) {
+            return;
+          }
+        }
+      }
     }
 
     private void evict(Cache cache, long incomingBytes) {

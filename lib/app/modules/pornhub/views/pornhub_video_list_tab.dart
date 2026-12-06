@@ -190,6 +190,7 @@ class _PornHubRetainedGrid extends StatelessWidget {
       () => PornHubListFooter(
         isLoadingMore: state.isLoadingMore.value,
         currentPage: state.page,
+        totalPages: state.totalPages.value,
         onJump: (page) => controller.jumpListPage(path, page),
         hasMore: state.hasMore.value,
         onLoadMore: () => controller.loadMore(path),

@@ -154,7 +154,7 @@ final class Media3Preloader {
     }
 
     final String host = Uri.parse(url).getHost();
-    final boolean isPornHub = host != null && host.endsWith(".phncdn.com");
+    final boolean isPornHub = host != null && host.toLowerCase(java.util.Locale.US).endsWith(".phncdn.com");
     final ExecutorService mediaExecutor = isPornHub ? PORNHUB_IO_EXECUTOR : IO_EXECUTOR;
     final Downloader downloader;
     try {
@@ -263,7 +263,7 @@ final class Media3Preloader {
       @NonNull Context context,
       @NonNull Map<String, String> headers,
       @Nullable String userAgent) {
-    DataSource.Factory httpFactory = SharedOkHttpClient.createFactory(headers, userAgent);
+    DataSource.Factory httpFactory = SharedOkHttpClient.createPreloadFactory(headers, userAgent);
     return new DefaultDataSource.Factory(context, httpFactory);
   }
 

@@ -68,12 +68,16 @@ void main() {
       final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final client = Dio();
       var upstreamRangeRequests = 0;
+      var upstreamWithoutRange = 0;
       final originSubscription = origin.listen((request) {
         unawaited(() async {
           final range = request.headers.value(HttpHeaders.rangeHeader);
           final match = RegExp(r'^bytes=(\d+)-(\d+)$').firstMatch(range ?? '');
           if (match == null) {
-            request.response.statusCode = HttpStatus.badRequest;
+            upstreamWithoutRange++;
+            request.response.statusCode = HttpStatus.ok;
+            request.response.contentLength = bytes.length;
+            request.response.add(bytes);
             await request.response.close();
             return;
           }
@@ -125,6 +129,18 @@ void main() {
         );
         expect(responses[0].data, bytes.sublist(start, end + 1));
         expect(responses[1].data, bytes.sublist(start + 4, end + 5));
+        final crossStart = HanimeMp4RangeProxy.chunkSize - 100;
+        final crossEnd = HanimeMp4RangeProxy.chunkSize + 100;
+        final cross = await fetch(crossStart, crossEnd);
+        expect(cross.headers.value(HttpHeaders.contentRangeHeader),
+            'bytes $crossStart-$crossEnd/${bytes.length}');
+        expect(cross.data, bytes.sublist(crossStart, crossEnd + 1));
+        final full = await client.get<List<int>>(localUrl,
+            options: Options(responseType: ResponseType.bytes));
+        expect(full.statusCode, HttpStatus.ok);
+        expect(full.data, bytes);
+        expect(upstreamWithoutRange, 0,
+            reason: 'an initial MP4 request should also populate the range cache');
       } finally {
         client.close(force: true);
         await proxy.close();
@@ -232,6 +248,100 @@ void main() {
       await origin.close(force: true);
       if (await cacheDirectory.exists()) {
         await cacheDirectory.delete(recursive: true);
+      }
+    }
+  });
+
+  test('full MP4 cache continues through pause and seek', () async {
+    const chunkCount = 14;
+    final bytes = List<int>.generate(
+      chunkCount * HanimeMp4RangeProxy.chunkSize,
+      (index) => (index * 17) & 0xff,
+    );
+    final requestedChunks = <int>[];
+    final inFlight = Completer<void>();
+    final release = Completer<void>();
+    var cachedFraction = 0.0;
+    final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final originSub = origin.listen((request) async {
+      final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
+      final parsed = HanimeMp4RangeProxy.parseByteRange(
+        rangeHeader,
+        totalLength: bytes.length,
+      )!;
+      final end = parsed.end ?? (bytes.length - 1);
+      final index = parsed.start ~/ HanimeMp4RangeProxy.chunkSize;
+      requestedChunks.add(index);
+      if (requestedChunks.contains(1) && requestedChunks.contains(2) &&
+          !inFlight.isCompleted) {
+        inFlight.complete();
+      }
+      if (index == 1 || index == 2) await release.future;
+      request.response.statusCode = HttpStatus.partialContent;
+      request.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+      request.response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes ${parsed.start}-$end/${bytes.length}',
+      );
+      request.response.contentLength = end - parsed.start + 1;
+      request.response.add(bytes.sublist(parsed.start, end + 1));
+      await request.response.close();
+    });
+
+    final cacheDir = await Directory.systemTemp.createTemp('hanime_window_');
+    final proxy = HanimeMp4RangeProxy.instance;
+    try {
+      await proxy.close();
+      proxy.setPrefetchEnabled(true);
+      proxy.setPlaybackPaused(false);
+      proxy.setAppBackgrounded(false);
+      await proxy.init(cacheDirectory: cacheDir);
+
+      final upstreamUrl =
+          'http://127.0.0.1:${origin.port}/watch/window-test.mp4';
+      proxy.onProgressUpdate = (_, fraction) => cachedFraction = fraction;
+      await proxy.prefetchInitial(
+        videoId: 'window-test',
+        url: upstreamUrl,
+        referer: 'https://hanime1.me/watch?v=window-test',
+      );
+      await inFlight.future.timeout(const Duration(seconds: 5));
+      // Warming the next item must not switch or cancel the active download.
+      await proxy.prefetchInitial(
+        videoId: 'next-video',
+        url: 'http://127.0.0.1:${origin.port}/watch/next.mp4',
+        referer: 'https://hanime1.me/watch?v=next-video',
+        firstChunkOnly: true,
+      );
+      // Scrubbing pauses the player; the cache must still reach the end.
+      proxy.setPlaybackPaused(true);
+      proxy.prioritizeSeek(
+        'window-test',
+        const Duration(seconds: 110),
+        const Duration(seconds: 140),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(requestedChunks.contains(11), isFalse,
+          reason: 'intermediate drag positions must not start speculative ranges');
+      release.complete();
+      final deadline = DateTime.now().add(const Duration(seconds: 8));
+      while (cachedFraction < 1 && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(cachedFraction, 1);
+      expect(requestedChunks.where((i) => i == 1).length, 1);
+      expect(requestedChunks.where((i) => i == 2).length, 1);
+    } finally {
+      if (!release.isCompleted) release.complete();
+      proxy.onProgressUpdate = null;
+      proxy.setPlaybackPaused(false);
+      proxy.setAppBackgrounded(false);
+      await proxy.close();
+      proxy.setPrefetchEnabled(false);
+      await originSub.cancel();
+      await origin.close(force: true);
+      if (await cacheDir.exists()) {
+        await cacheDir.delete(recursive: true);
       }
     }
   });

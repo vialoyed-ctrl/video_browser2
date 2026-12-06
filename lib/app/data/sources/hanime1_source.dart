@@ -311,10 +311,17 @@ class Hanime1Source implements VideoSource {
   /// 账户切换/退出时清理订阅、我的页与清单缓存，防止串号或旧数据残留。
   void clearAccountCaches() {
     _subCache.clear();
+    _subInFlight.clear();
     _profileCache.clear();
     _userTabCache.clear();
+    _userTabInFlight.clear();
     _playlistCache.clear();
     _playlistCacheExpires.clear();
+    _saveOptionsCache.clear();
+    _extraCache.clear();
+    unawaited(DiskJsonSnapshotCache.instance.clearByPrefix('h1_subs_v2::'));
+    unawaited(DiskJsonSnapshotCache.instance.clearByPrefix('h1_profile::'));
+    unawaited(DiskJsonSnapshotCache.instance.clearByPrefix('hanime1_user_tab_v1_'));
   }
 
   /// 取播放页附加元数据。返回 null 表示该视频尚未解析过详情。
@@ -1636,8 +1643,8 @@ class Hanime1Source implements VideoSource {
         return VideoPage(
           items: items,
           page: 1,
-          hasMore: true,
-          totalPages: 100,
+          hasMore: items.isNotEmpty,
+          totalPages: items.isNotEmpty ? 100 : 1,
           totalItems: items.length,
         );
       } catch (e, stack) {

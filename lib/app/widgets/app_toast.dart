@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:fluttertoast/fluttertoast.dart';
 import 'package:get/get.dart';
 
@@ -7,14 +9,14 @@ import 'package:get/get.dart';
 /// 3. 系统原生穿透层，完全不拦截屏幕触摸事件。
 class AppToast {
   static void show(String message) {
-    Fluttertoast.cancel();
-    Fluttertoast.showToast(
+    unawaited(Fluttertoast.cancel().catchError((Object _) => false));
+    unawaited(Fluttertoast.showToast(
       msg: message,
       toastLength: Toast.LENGTH_SHORT,
       gravity: ToastGravity.TOP,
       backgroundColor: Get.theme.colorScheme.inverseSurface,
       textColor: Get.theme.colorScheme.onInverseSurface,
       fontSize: 13.0,
-    );
+    ).catchError((Object _) => false));
   }
 }

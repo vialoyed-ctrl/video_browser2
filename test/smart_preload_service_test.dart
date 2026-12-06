@@ -134,4 +134,37 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(runs, 2);
   });
+
+  test('site91 and pornhub tasks are enabled and not hardcoded skipped', () async {
+    final service = SmartPreloadService(
+      staggerDelay: Duration.zero,
+      useIdleScheduler: false,
+      observeLifecycle: false,
+    );
+    addTearDown(service.disposeForTest);
+
+    final executed = <String>[];
+    service.enqueue(
+      SmartPreloadTask(
+        key: 'site91:home',
+        hostKey: 'site91',
+        priority: SmartPreloadPriority.high,
+        epoch: 0,
+        run: () async => executed.add('site91'),
+      ),
+    );
+    service.enqueue(
+      SmartPreloadTask(
+        key: 'pornhub:home',
+        hostKey: 'pornhub',
+        priority: SmartPreloadPriority.high,
+        epoch: 0,
+        run: () async => executed.add('pornhub'),
+      ),
+    );
+
+    await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+    expect(executed, containsAll(<String>['site91', 'pornhub']));
+  });
 }

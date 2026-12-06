@@ -119,10 +119,16 @@ class BiliVideoCardV extends StatelessWidget {
       child: Material(
         color: Colors.transparent,
         child: InkWell(
-          onTap: onTap,
+          onTap: () {
+            PreloadService.instance.cancelTouchPrewarm();
+            onTap?.call();
+          },
+          onTapCancel: PreloadService.instance.cancelTouchPrewarm,
           onTapDown: (_) {
-            PreloadService.instance.touchDown(video);
-            PlayerService.instance.preOpen(video);
+            PreloadService.instance.scheduleTouchPrewarm(video, () {
+              PreloadService.instance.touchDown(video);
+              PlayerService.instance.preOpen(video);
+            });
           },
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -532,10 +538,16 @@ class BiliVideoCardH extends StatelessWidget {
     final theme = Theme.of(context);
 
     return InkWell(
-      onTap: onTap,
+      onTap: () {
+        PreloadService.instance.cancelTouchPrewarm();
+        onTap?.call();
+      },
+      onTapCancel: PreloadService.instance.cancelTouchPrewarm,
       onTapDown: (_) {
-        PreloadService.instance.touchDown(video);
-        PlayerService.instance.preOpen(video);
+        PreloadService.instance.scheduleTouchPrewarm(video, () {
+          PreloadService.instance.touchDown(video);
+          PlayerService.instance.preOpen(video);
+        });
       },
       borderRadius: BorderRadius.circular(10),
       child: Padding(

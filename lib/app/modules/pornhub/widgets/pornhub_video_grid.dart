@@ -69,6 +69,7 @@ class PornHubListFooter extends StatelessWidget {
     this.emptyHint,
     this.isEmpty = false,
     this.currentPage = 1,
+    this.totalPages,
     this.onJump,
     this.sitePath,
   });
@@ -80,6 +81,7 @@ class PornHubListFooter extends StatelessWidget {
   final String? emptyHint;
   final bool isEmpty;
   final int currentPage;
+  final int? totalPages;
   final ValueChanged<int>? onJump;
   final String? sitePath;
 
@@ -101,6 +103,7 @@ class PornHubListFooter extends StatelessWidget {
     }
     final footer = AppendPaginationFooter(
       page: currentPage,
+      totalPages: totalPages,
       hasMore: hasMore,
       loading: isLoadingMore,
       error: errorText,

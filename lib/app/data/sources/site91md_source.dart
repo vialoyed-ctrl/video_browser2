@@ -31,9 +31,15 @@ import '../models/video_item.dart';
 import 'video_source.dart';
 
 class Site91MdSource implements VideoSource {
-  Site91MdSource({String? baseUrl, Dio? dio})
-    : _baseUrl = _cleanBaseUrl(baseUrl ?? ''),
-      _dio = dio ?? _createDio();
+  Site91MdSource({
+    String? baseUrl,
+    Dio? dio,
+    Future<({Map<String, dynamic>? info, String? jsonError, String titleFromPage, List<VideoItem> relatedVideos, int matchedContainers})> Function(String html, String baseUrl)? detailPageParser,
+  }) : _baseUrl = _cleanBaseUrl(baseUrl ?? ''),
+       _dio = dio ?? _createDio(),
+       _detailPageParser = detailPageParser;
+
+  final Future<({Map<String, dynamic>? info, String? jsonError, String titleFromPage, List<VideoItem> relatedVideos, int matchedContainers})> Function(String html, String baseUrl)? _detailPageParser;
 
   /// 永久保留、不可删除的主站。镜像站由用户在「选择内容域名」里自行添加/删除。
   static const String mainDomain = 'https://www.91md.me';
@@ -76,6 +82,18 @@ class Site91MdSource implements VideoSource {
   final Map<String, DateTime> _detailCacheTime = <String, DateTime>{};
   final Map<String, Future<VideoDetail?>> _detailRequests =
       <String, Future<VideoDetail?>>{};
+  final Map<String, Future<VideoDetail?>> _detailEnrichmentJobs =
+      <String, Future<VideoDetail?>>{};
+
+  /// 等待快速起播后的后台 HTML 详情解析完成（返回含相关推荐的完整详情）。
+  Future<VideoDetail?> waitForDetailEnrichment(String videoIdOrUrl) async {
+    final detailUrl = rebaseUrl(_resolveUrl(videoIdOrUrl));
+    final job = _detailEnrichmentJobs[detailUrl];
+    if (job != null) return job;
+    final cached = _detailCache[detailUrl];
+    if (cached != null && cached.relatedVideos.isNotEmpty) return cached;
+    return null;
+  }
 
   // ---------------------------------------------------------------------------
   // HTML 响应缓存（内存 + 磁盘）与并发去重（与 91 源同一策略）
@@ -1154,17 +1172,28 @@ class Site91MdSource implements VideoSource {
             variants: <VideoVariant>[VideoVariant(label: "原画 (Auto)", url: quickStream)],
           );
           _rememberDetail(detailUrl, quickDetail);
-          unawaited(() async {
+          late final Future<VideoDetail?> enrichmentJob;
+          enrichmentJob = () async {
             try {
-              final parsedBg = await Isolate.run(() => _parseDetailPageStatic(html, baseUrl));
+              final parsedBg = await (_detailPageParser ?? _runParseDetailPageStatic)(html, baseUrl);
               final fullDetail = VideoDetail(
                 video: VideoItem(id: detailUrl, title: qTitle.isEmpty ? parsedBg.titleFromPage : qTitle, author: "91麻豆", hlsUrl: quickStream, detailUrl: detailUrl),
                 relatedVideos: parsedBg.relatedVideos,
                 variants: <VideoVariant>[VideoVariant(label: "原画 (Auto)", url: quickStream)],
               );
+              if (!identical(_detailCache[detailUrl], quickDetail)) return null;
               _rememberDetail(detailUrl, fullDetail);
-            } catch (_) {}
-          }());
+              return fullDetail;
+            } catch (_) {
+              return null;
+            } finally {
+              if (identical(_detailEnrichmentJobs[detailUrl], enrichmentJob)) {
+                _detailEnrichmentJobs.remove(detailUrl);
+              }
+            }
+          }();
+          _detailEnrichmentJobs[detailUrl] = enrichmentJob;
+          unawaited(enrichmentJob);
           return quickDetail;
         }
       }
@@ -1217,6 +1246,15 @@ class Site91MdSource implements VideoSource {
       rethrow; // 交给上层把具体原因（如加密不支持）反馈到 UI
     }
   }
+
+  static Future<({
+    Map<String, dynamic>? info,
+    String? jsonError,
+    String titleFromPage,
+    List<VideoItem> relatedVideos,
+    int matchedContainers,
+  })> _runParseDetailPageStatic(String html, String baseUrl) =>
+      Isolate.run(() => _parseDetailPageStatic(html, baseUrl));
 
   static ({
     Map<String, dynamic>? info,

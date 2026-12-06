@@ -64,8 +64,23 @@ class _RetainedPageSliverState extends State<RetainedPageSliver> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  void initState() {
+    super.initState();
     _update();
+  }
+
+  @override
+  void didUpdateWidget(covariant RetainedPageSliver oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.items, widget.items) ||
+        oldWidget.page != widget.page ||
+        oldWidget.replacementGeneration != widget.replacementGeneration) {
+      _update();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     var start = 0;
     final slivers = <Widget>[];
     for (var i = 0; i < _ends.length; i++) {

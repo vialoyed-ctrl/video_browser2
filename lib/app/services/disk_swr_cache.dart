@@ -14,7 +14,6 @@ import 'package:get/get.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/app_logger.dart';
-import '../widgets/app_toast.dart';
 import '../data/models/video_item.dart';
 import '../data/sources/video_source.dart';
 
@@ -605,6 +604,7 @@ class DiskJsonSnapshotCache {
   static const String _prefix = 'json_snap_v1_';
   static const String _indexKey = 'json_snap_v1__index';
   static const int _maxDiskKeys = 120;
+  static const int _maxMemoryKeys = 120;
 
   final Map<String, Map<String, dynamic>> _memory =
       <String, Map<String, dynamic>>{};
@@ -632,8 +632,35 @@ class DiskJsonSnapshotCache {
     return null;
   }
 
+  Future<void> clearByPrefix(String prefix) async {
+    _memory.removeWhere((k, _) => k.startsWith(prefix));
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final index = (prefs.getStringList(_indexKey) ?? <String>[]).toList();
+      final toRemove = <String>[];
+      for (final sKey in prefs.getKeys()) {
+        if (!sKey.startsWith(_prefix) || sKey == _indexKey) continue;
+        try {
+          final rawKey = utf8.decode(base64Url.decode(sKey.substring(_prefix.length)));
+          if (rawKey.startsWith(prefix)) toRemove.add(sKey);
+        } catch (_) {}
+      }
+      for (final sKey in toRemove) {
+        await prefs.remove(sKey);
+        index.remove(sKey);
+      }
+      await prefs.setStringList(_indexKey, index);
+    } catch (e) {
+      AppLogger.d('JsonSnapshot', '按前缀清理快照失败 ($prefix): $e');
+    }
+  }
+
   Future<void> writeJson(String key, Map<String, dynamic> data) async {
+    _memory.remove(key);
     _memory[key] = data;
+    while (_memory.length > _maxMemoryKeys) {
+      _memory.remove(_memory.keys.first);
+    }
     try {
       final prefs = await SharedPreferences.getInstance();
       final sKey = _storageKey(key);
@@ -683,7 +710,7 @@ class DiskJsonSnapshotCache {
     Iterable<String?> urls, {
     Map<String, String>? headers,
     int limit = 8,
-    Duration timeout = const Duration(seconds: 3),
+    Duration timeout = const Duration(milliseconds: 450),
   }) async {
     final ctx = Get.context;
     if (ctx == null) return;
@@ -719,9 +746,5 @@ class DiskJsonSnapshotCache {
   }
 
   /// 有新增视频时弹出轻量提示。
-  static void notifyUpdated(int added) {
-    if (added > 0) {
-      AppToast.show('更新了 $added 个视频');
-    }
-  }
+  static void notifyUpdated(int added) {}
 }

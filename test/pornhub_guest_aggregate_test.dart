@@ -1,77 +1,64 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
-import 'package:video_browser/app/data/models/pornhub_models.dart';
 import 'package:video_browser/app/data/models/video_item.dart';
 import 'package:video_browser/app/data/sources/pornhub_source.dart';
 import 'package:video_browser/app/data/sources/video_source.dart';
 import 'package:video_browser/app/modules/pornhub/pornhub_controller.dart';
+import 'package:video_browser/app/services/pornhub_auth_service.dart';
 
-class GuestFeedSource extends PornHubSource {
+class FeedSource extends PornHubSource {
   final calls = <String>[];
-
   @override
-  Future<VideoPage> fetchCreatorVideos(String creatorPath, {int page = 1}) async {
-    calls.add('$creatorPath:$page');
-    final isFirst = creatorPath == '/model/a';
-    final id = isFirst ? 'a$page' : 'b$page';
-    final date = isFirst ? '2026-01-01' : '2026-02-01';
+  Future<VideoPage> fetchSubscriptionsFeed({int page = 1}) async {
+    calls.add('official:$page');
     return VideoPage(
-      items: [VideoItem(id: id, title: id, author: 'a', hlsUrl: '', publishedAt: date)],
+      items: [
+        VideoItem(
+          id: 'official$page',
+          title: 'official',
+          author: '',
+          hlsUrl: '',
+        ),
+      ],
       page: page,
       hasMore: page == 1,
     );
   }
 
   @override
-  Future<VideoPage> fetchSubscriptionsFeed({int page = 1}) =>
-      throw StateError('account feed must not be used');
+  Future<VideoPage> fetchCreatorVideos(String path, {int page = 1}) async {
+    calls.add('$path:$page');
+    return VideoPage(
+      items: [
+        VideoItem(id: 'creator$page', title: 'creator', author: '', hlsUrl: ''),
+      ],
+      page: page,
+      hasMore: false,
+    );
+  }
 }
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-
-  test('aggregate loads at most four creators before showing results', () async {
+  test('all subscriptions uses only official account pages', () async {
     Get.testMode = true;
-    final source = GuestFeedSource();
+    final source = FeedSource();
     final controller = PornHubController(source);
-    controller.subscriptions.assignAll([
-      for (var i = 0; i < 6; i++)
-        PornHubSubscription(name: 'creator $i', path: '/model/$i'),
-    ]);
-    addTearDown(() {
-      controller.onClose();
-      Get.reset();
-    });
-
     await controller.loadFeed(reset: true);
-    expect(source.calls, [
-      '/model/0:1', '/model/1:1', '/model/2:1', '/model/3:1',
-    ]);
+    expect(source.calls, ['official:1']);
     await controller.loadMoreFeed();
-    expect(source.calls.skip(4), [
-      '/model/4:1', '/model/5:1', '/model/0:2', '/model/1:2',
-    ]);
+    expect(source.calls, ['official:1', 'official:2']);
+    expect(controller.feedVideos.map((v) => v.id), ['official1', 'official2']);
+    expect(controller.feedHasMore, false);
+    controller.onClose();
+    Get.reset();
   });
-
-  test('all subscriptions aggregate guest creator pages and paginate', () async {
+  test('logged-out account feed does not start a request', () async {
     Get.testMode = true;
-    final source = GuestFeedSource();
-    final controller = PornHubController(source);
-    controller.subscriptions.assignAll(const [
-      PornHubSubscription(name: 'a', path: '/model/a'),
-      PornHubSubscription(name: 'b', path: '/model/b'),
-    ]);
-    addTearDown(() {
-      controller.onClose();
-      Get.reset();
-    });
-
-    await controller.loadFeed(reset: true);
-    expect(controller.feedVideos.map((v) => v.id), ['b1', 'a1']);
-    expect(controller.feedHasMore, isTrue);
-    await controller.loadMoreFeed();
-    expect(controller.feedVideos.map((v) => v.id), ['b1', 'b2', 'a1', 'a2']);
-    expect(controller.feedHasMore, isFalse);
-    expect(source.calls, ['/model/a:1', '/model/b:1', '/model/a:2', '/model/b:2']);
+    final auth = Get.put(PornHubAuthService());
+    expect(auth.isLoggedIn.value, false);
+    final result = await PornHubSource().fetchSubscriptionsFeed();
+    expect(result.summary, PornHubSource.loginRequiredMessage);
+    Get.reset();
   });
 }

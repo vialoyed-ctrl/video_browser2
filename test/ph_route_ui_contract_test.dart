@@ -158,12 +158,15 @@ void main() {
     testWidgets('$mode account action busy leaves existing cards stable', (
       tester,
     ) async {
+      final auth = PornHubAuthService()..isLoggedIn.value = true;
+      Get.put<PornHubAuthService>(auth);
       await mount(tester, mode);
       var cards = 0;
       debugOnRebuildDirtyWidget = (e, _) {
         if (e.widget is BiliVideoCardV) cards++;
       };
-      await tester.tap(find.text(mode == 'playlist' ? '收藏片单' : '订阅'));
+      final idleLabel = mode == 'playlist' ? '收藏管理' : '订阅管理';
+      await tester.tap(find.text(idleLabel));
       await tester.pump();
       expect(find.text(mode == 'playlist' ? '保存中…' : '处理中'), findsOneWidget);
       expect(source.actions.length, 1);
@@ -174,7 +177,7 @@ void main() {
       await tester.pumpAndSettle();
       // Fluttertoast owns a one-second delayed flag reset even with a mocked channel.
       await tester.pump(const Duration(seconds: 1));
-      expect(find.text(mode == 'playlist' ? '收藏片单' : '订阅'), findsOneWidget);
+      expect(find.text(idleLabel), findsOneWidget);
       expect(cards, 0);
       expect(
         source.actionArguments.single,

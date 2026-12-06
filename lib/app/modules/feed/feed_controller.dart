@@ -43,7 +43,13 @@ class FeedController extends GetxController {
 
   /// 加载状态与错误
   final RxBool isLoading = false.obs;
+  final RxBool isLoadingMore = false.obs;
   final RxnString error = RxnString();
+  final RxnString loadMoreError = RxnString();
+  final RxInt replacementGeneration = 0.obs;
+  bool lastLoadWasAppend = false;
+  int _displayStartPage = 1;
+  bool get hasMore => currentPage.value < totalPages.value;
 
   /// 分页信息
   final RxInt currentPage = 1.obs;
@@ -60,6 +66,9 @@ class FeedController extends GetxController {
 
   /// 每个作者已拉取到的网站底层页码：author -> fetchedPage
   final Map<String, int> _authorFetchedPages = <String, int>{};
+  final Map<String, int> _authorTotalPages = <String, int>{};
+  final Map<String, int> _authorTotalItems = <String, int>{};
+  final Map<String, bool> _authorHasMore = <String, bool>{};
 
   int _request = 0;
   Worker? _subscriptionsWorker;
@@ -96,6 +105,10 @@ class FeedController extends GetxController {
   void selectAuthor(String author) {
     if (selectedAuthor.value == author) return;
     selectedAuthor.value = author;
+    _displayStartPage = 1;
+    lastLoadWasAppend = false;
+    replacementGeneration.value++;
+    loadMoreError.value = null;
     final mem = DiskJsonSnapshotCache.instance.peekMemory(_snapKey(author));
     if (mem != null && mem['items'] is List && (mem['items'] as List).isNotEmpty) {
       final cached = (mem['items'] as List)
@@ -118,6 +131,7 @@ class FeedController extends GetxController {
     final request = ++_request;
     if (subscriptions.isEmpty) {
       isLoading.value = false;
+      isLoadingMore.value = false;
       error.value = null;
       displayVideos.clear();
       _aggregatedPool.clear();
@@ -126,15 +140,27 @@ class FeedController extends GetxController {
       totalPages.value = 1;
       totalCount.value = 0;
       currentPage.value = 1;
+      _displayStartPage = 1;
+      lastLoadWasAppend = false;
+      replacementGeneration.value++;
+      loadMoreError.value = null;
       return;
     }
 
     if (reset) {
+      isLoadingMore.value = false;
       currentPage.value = 1;
+      _displayStartPage = 1;
+      lastLoadWasAppend = false;
+      replacementGeneration.value++;
+      loadMoreError.value = null;
       _aggregatedPool.clear();
       _seenVideoIds.clear();
       _publishedDateCache.clear();
       _authorFetchedPages.clear();
+      _authorTotalPages.clear();
+      _authorTotalItems.clear();
+      _authorHasMore.clear();
     }
 
     final currentTargetAuthor = selectedAuthor.value;
@@ -170,6 +196,8 @@ class FeedController extends GetxController {
         unawaited(DiskJsonSnapshotCache.instance.writeJson(sKey, {
           'items': _aggregatedPool.take(48).map(DiskJsonSnapshotCache.encodeCompactVideo).toList(growable: false),
         }));
+        lastLoadWasAppend = false;
+        replacementGeneration.value++;
         _updateDisplayPage();
         if (oldIds.isNotEmpty) DiskJsonSnapshotCache.notifyUpdated(added);
       } else if (displayVideos.isEmpty) {
@@ -190,64 +218,90 @@ class FeedController extends GetxController {
     final request = _request;
     if (currentPage.value > 1) {
       currentPage.value--;
+      _displayStartPage = currentPage.value;
+      lastLoadWasAppend = false;
+      replacementGeneration.value++;
       if (isClosed || request != _request) return;
       _updateDisplayPage();
       _scrollToTop();
     }
   }
 
-  /// 下一页
+  /// 下一页（累积追加在底部）
   Future<void> nextPage() async {
-    if (isClosed || isLoading.value) return;
+    if (isClosed || isLoading.value || isLoadingMore.value) return;
     final request = _request;
     if (currentPage.value < totalPages.value) {
-      currentPage.value++;
-      // 如果当前内存池中的条目不足下一页的 24 条，尝试补充拉取
-      final neededCount = currentPage.value * pageSize;
-      if (_aggregatedPool.length < neededCount) {
-        isLoading.value = true;
-        try {
-          if (selectedAuthor.value == 'ALL') {
-            await _fetchAggregatedMore(request);
-          } else {
-            await _fetchSingleAuthorMore(selectedAuthor.value, request);
+      final targetPage = currentPage.value + 1;
+      final neededCount = targetPage * pageSize;
+      isLoadingMore.value = true;
+      loadMoreError.value = null;
+      try {
+        if (_aggregatedPool.length < neededCount) {
+          for (var round = 0; round < 10 && _aggregatedPool.length < neededCount; round++) {
+            final beforeLen = _aggregatedPool.length;
+            if (selectedAuthor.value == 'ALL') {
+              await _fetchAggregatedMore(request);
+            } else {
+              await _fetchSingleAuthorMore(selectedAuthor.value, request);
+            }
+            if (isClosed || request != _request) return;
+            if (_aggregatedPool.length == beforeLen) break;
           }
-        } finally {
-          if (!isClosed && request == _request) isLoading.value = false;
         }
+        if (isClosed || request != _request) return;
+        currentPage.value = targetPage;
+        lastLoadWasAppend = true;
+        _updateDisplayPage();
+      } catch (_) {
+        if (!isClosed && request == _request) {
+          loadMoreError.value = '加载下一页失败，点击重试';
+        }
+      } finally {
+        if (!isClosed && request == _request) isLoadingMore.value = false;
       }
-      if (isClosed || request != _request) return;
-      _updateDisplayPage();
-      _scrollToTop();
     }
   }
 
-  /// 跳转至指定页
+  /// 跳转至指定页（重置从目标页开始）
   Future<void> goToPage(int target) async {
-    if (isClosed || isLoading.value) return;
+    if (isClosed || isLoading.value || isLoadingMore.value) return;
     final request = _request;
     if (target < 1 ||
         target > totalPages.value ||
         target == currentPage.value) {
       return;
     }
-    currentPage.value = target;
-    final neededCount = currentPage.value * pageSize;
-    if (_aggregatedPool.length < neededCount) {
-      isLoading.value = true;
-      try {
-        if (selectedAuthor.value == 'ALL') {
-          await _fetchAggregatedMore(request);
-        } else {
-          await _fetchSingleAuthorMore(selectedAuthor.value, request);
+    final neededCount = target * pageSize;
+    isLoadingMore.value = true;
+    loadMoreError.value = null;
+    try {
+      if (_aggregatedPool.length < neededCount) {
+        for (var round = 0; round < 10 && _aggregatedPool.length < neededCount; round++) {
+          final beforeLen = _aggregatedPool.length;
+          if (selectedAuthor.value == 'ALL') {
+            await _fetchAggregatedMore(request);
+          } else {
+            await _fetchSingleAuthorMore(selectedAuthor.value, request);
+          }
+          if (isClosed || request != _request) return;
+          if (_aggregatedPool.length == beforeLen) break;
         }
-      } finally {
-        if (!isClosed && request == _request) isLoading.value = false;
       }
+      if (isClosed || request != _request) return;
+      _displayStartPage = target;
+      currentPage.value = target;
+      lastLoadWasAppend = false;
+      replacementGeneration.value++;
+      _updateDisplayPage();
+      _scrollToTop();
+    } catch (_) {
+      if (!isClosed && request == _request) {
+        loadMoreError.value = '跳转页码失败，点击重试';
+      }
+    } finally {
+      if (!isClosed && request == _request) isLoadingMore.value = false;
     }
-    if (isClosed || request != _request) return;
-    _updateDisplayPage();
-    _scrollToTop();
   }
 
   void _scrollToTop() {
@@ -262,22 +316,64 @@ class FeedController extends GetxController {
 
   /// 根据当前 currentPage 更新 displayVideos
   void _updateDisplayPage() {
-    totalCount.value = _aggregatedPool.length;
-    totalPages.value = max(1, (_aggregatedPool.length / pageSize).ceil());
+    final poolPages = max(1, (_aggregatedPool.length / pageSize).ceil());
+    var computedTotalCount = _aggregatedPool.length;
+    var computedTotalPages = poolPages;
+    final author = selectedAuthor.value;
+    if (author != 'ALL') {
+      final serverItems = _authorTotalItems[author] ?? 0;
+      final serverPages = _authorTotalPages[author] ?? 0;
+      final hasMore = _authorHasMore[author] ?? false;
+      if (serverItems > computedTotalCount) {
+        computedTotalCount = serverItems;
+      }
+      final byItems = serverItems > 0 ? (serverItems / pageSize).ceil() : 0;
+      computedTotalPages = max(poolPages, max(serverPages, byItems));
+      if (hasMore && computedTotalPages <= poolPages) {
+        computedTotalPages = poolPages + 1;
+      }
+    } else if (subscriptions.isNotEmpty) {
+      var sumItems = 0;
+      var anyMore = false;
+      for (final a in subscriptions) {
+        final ti = _authorTotalItems[a] ?? 0;
+        if (ti > 0) sumItems += ti;
+        if (_authorHasMore[a] ?? false) anyMore = true;
+      }
+      if (sumItems > computedTotalCount) {
+        computedTotalCount = sumItems;
+      }
+      final bySum = sumItems > 0 ? (sumItems / pageSize).ceil() : 0;
+      computedTotalPages = max(poolPages, bySum);
+      if (anyMore && computedTotalPages <= poolPages) {
+        computedTotalPages = poolPages + 1;
+      }
+    }
+    totalCount.value = computedTotalCount;
+    totalPages.value = computedTotalPages;
 
+    if (_displayStartPage > totalPages.value) {
+      _displayStartPage = totalPages.value;
+    }
     if (currentPage.value > totalPages.value) {
       currentPage.value = totalPages.value;
     }
+    if (currentPage.value < _displayStartPage) {
+      currentPage.value = _displayStartPage;
+    }
 
-    final start = (currentPage.value - 1) * pageSize;
+    final start = (_displayStartPage - 1) * pageSize;
     if (start >= _aggregatedPool.length) {
       displayVideos.clear();
       return;
     }
-    final end = min(start + pageSize, _aggregatedPool.length);
+    final end = min(currentPage.value * pageSize, _aggregatedPool.length);
     final pageItems = _aggregatedPool.sublist(start, end);
     displayVideos.assignAll(pageItems);
-    PreloadService.instance.preloadList(pageItems);
+    final latestStart = max(start, (currentPage.value - 1) * pageSize);
+    if (latestStart < end) {
+      PreloadService.instance.preloadList(_aggregatedPool.sublist(latestStart, end));
+    }
   }
 
   /// 拉取全部关注作者的一批视频并合并排序（限流并发，避免打满连接池触发风控）
@@ -286,10 +382,7 @@ class FeedController extends GetxController {
     if (authors.isEmpty) return;
 
     const int maxConcurrent = 4;
-    final results = List<List<VideoItem>>.filled(
-      authors.length,
-      const <VideoItem>[],
-    );
+    final results = List<VideoPage?>.filled(authors.length, null);
     var cursor = 0;
 
     Future<void> worker() async {
@@ -298,6 +391,7 @@ class FeedController extends GetxController {
         final index = cursor++;
         if (index >= authors.length) return;
         final author = authors[index];
+        if (_authorHasMore[author] == false) continue;
         final nextPage = (_authorFetchedPages[author] ?? 0) + 1;
         results[index] = await _fetchAuthorPage(author, nextPage);
       }
@@ -309,37 +403,48 @@ class FeedController extends GetxController {
     );
     if (isClosed || request != _request) return;
 
+    final batch = <VideoItem>[];
     for (int i = 0; i < authors.length; i++) {
       final author = authors[i];
-      final items = results[i];
-      if (items.isNotEmpty) {
+      final res = results[i];
+      if (res == null) continue;
+      if (res.totalPages > 0) _authorTotalPages[author] = res.totalPages;
+      if (res.totalItems > 0) _authorTotalItems[author] = res.totalItems;
+      _authorHasMore[author] = res.hasMore && res.items.isNotEmpty;
+      if (res.items.isNotEmpty) {
         _authorFetchedPages[author] = (_authorFetchedPages[author] ?? 0) + 1;
-        for (final item in items) {
+        for (final item in res.items) {
           if (_seenVideoIds.add(item.id)) {
-            _aggregatedPool.add(item);
+            batch.add(item);
           }
         }
       }
     }
-
-    // 核心要求：按照时间排序，新的在前
-    _sortAggregatedPool();
+    final now = DateTime.now();
+    for (final item in batch) {
+      _publishedDateCache.putIfAbsent(item.id, () => parsePublishedDate(item.publishedAt, reference: now));
+    }
+    batch.sort((a, b) => _publishedDateCache[b.id]!.compareTo(_publishedDateCache[a.id]!));
+    _aggregatedPool.addAll(batch);
   }
 
   /// 拉取单个作者的视频（并发拉取连续 2 页以凑足 24 个视频）
   Future<void> _fetchSingleAuthorMore(String author, int request) async {
     final basePage = _authorFetchedPages[author] ?? 0;
-    final pages = await Future.wait<List<VideoItem>>(<Future<List<VideoItem>>>[
+    final pages = await Future.wait<VideoPage>(<Future<VideoPage>>[
       _fetchAuthorPage(author, basePage + 1),
       _fetchAuthorPage(author, basePage + 2),
     ]);
     if (isClosed || request != _request) return;
 
     for (int k = 0; k < pages.length; k++) {
-      final items = pages[k];
-      if (items.isEmpty) break;
+      final res = pages[k];
+      if (res.totalPages > 0) _authorTotalPages[author] = res.totalPages;
+      if (res.totalItems > 0) _authorTotalItems[author] = res.totalItems;
+      _authorHasMore[author] = res.hasMore && res.items.isNotEmpty;
+      if (res.items.isEmpty) break;
       _authorFetchedPages[author] = basePage + k + 1;
-      for (final item in items) {
+      for (final item in res.items) {
         if (_seenVideoIds.add(item.id)) {
           _aggregatedPool.add(item);
         }
@@ -362,30 +467,38 @@ class FeedController extends GetxController {
     );
   }
 
-  Future<List<VideoItem>> _fetchAuthorPage(String author, int page) async {
+  Future<VideoPage> _fetchAuthorPage(String author, int page) async {
     final clean = author.trim();
-    if (clean.isEmpty) return const <VideoItem>[];
+    if (clean.isEmpty) {
+      return VideoPage(items: const <VideoItem>[], page: page, hasMore: false);
+    }
     try {
       final res = await _source.search(
         query: SearchQuery(keyword: clean, searchType: SearchType.authorId),
         page: page,
         pageSize: pageSize,
       );
-      if (res.items.isNotEmpty || page > 1) return res.items;
+      if (res.items.isNotEmpty || page > 1) return res;
       final kwRes = await _source.search(
         query: SearchQuery(keyword: clean, searchType: SearchType.videoName),
         page: page,
         pageSize: pageSize,
       );
-      if (kwRes.items.isEmpty) return const <VideoItem>[];
+      if (kwRes.items.isEmpty) return kwRes;
       final lower = clean.toLowerCase();
       final exact = kwRes.items
           .where((v) => v.author.trim().toLowerCase() == lower || v.author.toLowerCase().contains(lower))
           .toList(growable: false);
-      return exact.isNotEmpty ? exact : kwRes.items;
+      return VideoPage(
+        items: exact.isNotEmpty ? exact : kwRes.items,
+        page: kwRes.page,
+        totalPages: kwRes.totalPages,
+        totalItems: kwRes.totalItems,
+        hasMore: kwRes.hasMore,
+      );
     } catch (e) {
       AppLogger.w('FeedController', '拉取作者 [$clean] 第 $page 页失败: $e');
-      return const <VideoItem>[];
+      return VideoPage(items: const <VideoItem>[], page: page, hasMore: false);
     }
   }
 

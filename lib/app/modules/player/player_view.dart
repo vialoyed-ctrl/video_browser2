@@ -207,9 +207,11 @@ class _PlayerViewState extends State<PlayerView> {
                 final size = vp.value.size;
                 final w = size.width > 0 ? size.width : 16.0;
                 final h = size.height > 0 ? size.height : 9.0;
-                final player = VideoPlayer(
-                  vp,
-                  key: ValueKey('vp_${vp.hashCode}_${vp.dataSource}'),
+                final player = RepaintBoundary(
+                  child: VideoPlayer(
+                    vp,
+                    key: ValueKey('vp_${vp.hashCode}_${vp.dataSource}'),
+                  ),
                 );
 
                 return Container(
@@ -235,14 +237,7 @@ class _PlayerViewState extends State<PlayerView> {
 
             // 1.1 封面占位无缝过渡层：在视频第一帧出画前始终显示高清封面，杜绝黑屏死角感知与异常灰屏
             Obx(() {
-              final isInitialized = controller.isInitialized.value;
-              final vp = controller.videoPlayerController;
-              final hasFrame =
-                  vp != null &&
-                  isInitialized &&
-                  vp.value.isInitialized &&
-                  vp.value.size.width > 0 &&
-                  controller.position.value > Duration.zero;
+              final hasFrame = controller.hasFirstFrame.value;
               final coverUrl = controller.video.value?.thumbnailUrl;
               return IgnorePointer(
                 child: AnimatedOpacity(
@@ -262,14 +257,7 @@ class _PlayerViewState extends State<PlayerView> {
             // Keep the existing 91 loading feedback. Hanime1 displays its cover
             // while the stream resolves, without a blocking spinner overlay.
             Obx(() {
-              final isInitialized = controller.isInitialized.value;
-              final vp = controller.videoPlayerController;
-              final hasFrame =
-                  vp != null &&
-                  isInitialized &&
-                  vp.value.isInitialized &&
-                  vp.value.size.width > 0 &&
-                  controller.position.value > Duration.zero;
+              final hasFrame = controller.hasFirstFrame.value;
               if (_isHanime1Video(controller.video.value) ||
                   hasFrame ||
                   controller.error.value != null ||
@@ -393,17 +381,10 @@ class _PlayerViewState extends State<PlayerView> {
 
             // 7. 浮层控制栏（自动淡入淡出；滑动 Seek、调亮度/音量 HUD 期间绝不显示控制栏，保持纯净画面）
             Obx(() {
-              final isSeeking = controller.isSeeking.value;
-              final isHudActive =
-                  isSeeking ||
-                  controller.showBrightnessHud.value ||
-                  controller.showVolumeHud.value;
-              final visible = controller.showControls.value && !isHudActive;
+              final visible = controller.showControls.value;
               return AnimatedOpacity(
                 opacity: visible ? 1.0 : 0.0,
-                duration: isHudActive
-                    ? Duration.zero
-                    : const Duration(milliseconds: 250),
+                duration: const Duration(milliseconds: 250),
                 child: IgnorePointer(
                   ignoring: !visible,
                   child: Stack(
@@ -651,19 +632,12 @@ class _PlayerViewState extends State<PlayerView> {
       final hasMore = controller.authorPlaylistHasMore.value;
       final isLoading = controller.authorPlaylistLoading.value;
 
-      // 展平为「视频行 + 每页末尾的内联分页分割条」混合列表
-      final rows = <({VideoItem? video, int? dividerPage})>[];
-      if (!oldestFirst && chunks.isNotEmpty) {
-        for (final c in chunks) {
-          for (final v in c.videos) {
-            rows.add((video: v, dividerPage: null));
-          }
-          rows.add((video: null, dividerPage: c.page));
-        }
-      } else {
-        for (final v in fallbackItems) {
-          rows.add((video: v, dividerPage: null));
-        }
+      // 统一使用全局排好序的已加载列表；若为分页作者列表，在末尾保留翻页控制条
+      final rows = <({VideoItem? video, int? dividerPage})>[
+        for (final v in fallbackItems) (video: v, dividerPage: null),
+      ];
+      if (chunks.isNotEmpty) {
+        rows.add((video: null, dividerPage: chunks.last.page));
       }
 
       return Positioned.fill(
@@ -714,11 +688,14 @@ class _PlayerViewState extends State<PlayerView> {
                           padding: const EdgeInsets.only(bottom: 6),
                           child: Row(
                             children: [
-                              Text(
-                                '播放列表 (${fallbackItems.length})',
-                                style: const TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w600),
+                              Expanded(
+                                child: Text(
+                                  '播放列表 (${fallbackItems.length})',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w600),
+                                ),
                               ),
-                              const Spacer(),
                               GestureDetector(
                                 onTap: () => controller.setPlaylistSortOldestFirst(false),
                                 child: Container(
@@ -773,10 +750,11 @@ class _PlayerViewState extends State<PlayerView> {
                               itemBuilder: (_, index) {
                                 final row = rows[index];
                                 if (row.dividerPage != null) {
-                                  final pg = row.dividerPage!;
+                                  final firstPg = chunks.isNotEmpty ? chunks.first.page : row.dividerPage!;
+                                  final lastPg = chunks.isNotEmpty ? chunks.last.page : row.dividerPage!;
                                   final loadedPages = chunks.map((e) => e.page).toSet();
-                                  final canPrev = pg > 1 && !loadedPages.contains(pg - 1) && !isLoading;
-                                  final canNext = (hasMore || pg < totalPages) && !loadedPages.contains(pg + 1) && !isLoading;
+                                  final canPrev = firstPg > 1 && !loadedPages.contains(firstPg - 1) && !isLoading;
+                                  final canNext = (hasMore || lastPg < totalPages) && !loadedPages.contains(lastPg + 1) && !isLoading;
                                   return Padding(
                                     padding: const EdgeInsets.symmetric(vertical: 4),
                                     child: Row(
@@ -787,7 +765,7 @@ class _PlayerViewState extends State<PlayerView> {
                                         InkWell(
                                           borderRadius: BorderRadius.circular(12),
                                           onTap: canPrev
-                                              ? () => unawaited(controller.loadAuthorPlaylist(page: pg - 1, append: true))
+                                              ? () => unawaited(controller.loadAuthorPlaylist(page: firstPg - 1, append: true))
                                               : null,
                                           child: Padding(
                                             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
@@ -804,7 +782,7 @@ class _PlayerViewState extends State<PlayerView> {
                                         Padding(
                                           padding: const EdgeInsets.symmetric(horizontal: 6),
                                           child: Text(
-                                            '第$pg页',
+                                            firstPg == lastPg ? '第$lastPg页' : '第$firstPg-$lastPg页',
                                             style: const TextStyle(
                                               fontSize: 11.5,
                                               color: Colors.white70,
@@ -815,7 +793,7 @@ class _PlayerViewState extends State<PlayerView> {
                                         InkWell(
                                           borderRadius: BorderRadius.circular(12),
                                           onTap: canNext
-                                              ? () => unawaited(controller.loadAuthorPlaylist(page: pg + 1, append: true))
+                                              ? () => unawaited(controller.loadAuthorPlaylist(page: lastPg + 1, append: true))
                                               : null,
                                           child: Padding(
                                             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
@@ -967,71 +945,77 @@ class _PlayerViewState extends State<PlayerView> {
       bottom: 0,
       left: 0,
       right: 0,
-      child: Obx(() {
-        final fs = controller.isFullscreen.value;
-        final insetH = fs ? (MediaQuery.sizeOf(context).width * 0.075).clamp(28.0, 68.0) : 0.0;
-        return Container(
-        padding: const EdgeInsets.only(bottom: 4),
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.bottomCenter,
-            end: Alignment.topCenter,
-            colors: [Color(0xE6000000), Color(0x99000000), Colors.transparent],
-            stops: [0.0, 0.7, 1.0],
-          ),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // 1. 上层：全宽水平进度条（对齐图2：独立位于按钮上方，浅蓝紫游标与轨道）
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: fs ? insetH : 12),
-              child: Obx(() {
-                final hasDuration = controller.duration.value > Duration.zero;
-                final totalDur = hasDuration
-                    ? controller.duration.value
-                    : const Duration(seconds: 1);
-                // 拖动进度条时位置由手指决定，优先读 scrubPosition。
-                final currentPos = controller.isScrubbing.value
-                    ? controller.scrubPosition.value
-                    : controller.isSeeking.value
-                    ? controller.seekPreviewPosition.value
-                    : (hasDuration ? controller.position.value : Duration.zero);
-                final currentBuffered = hasDuration
-                    ? controller.buffered.value
-                    : Duration.zero;
-
-                return FrameScrubBar(
-                  progress: currentPos,
-                  buffered: currentBuffered,
-                  total: totalDur,
-                  // 帧率来自当前选中视频轨；拿不到时气泡只显示时间。
-                  frameRate: controller.scrubFrameRate,
-                  progressBarColor: AppTheme.playerAccent,
-                  baseBarColor: Colors.white24,
-                  bufferedBarColor: AppTheme.playerBuffer,
-                  thumbColor: AppTheme.playerAccent,
-                  thumbGlowColor: AppTheme.playerGlow,
-                  thumbRadius: controller.isSeeking.value ? 7.5 : 6.0,
-                  thumbGlowRadius: controller.isSeeking.value ? 16.0 : 12.0,
-                  barHeight: 3.0,
-                  // 拖动过程中画面实时跟随手指（逐帧），松手落到精确位置。
-                  onScrubStart: controller.beginScrub,
-                  onScrubUpdate: controller.updateScrub,
-                  onScrubEnd: (at) => controller.endScrub(),
-                );
-              }),
+      child: RepaintBoundary(
+        child: Obx(() {
+          final fs = controller.isFullscreen.value;
+          final insetH = fs ? (MediaQuery.sizeOf(context).width * 0.075).clamp(28.0, 68.0) : 0.0;
+          return Container(
+          padding: const EdgeInsets.only(bottom: 4),
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.bottomCenter,
+              end: Alignment.topCenter,
+              colors: [Color(0xE6000000), Color(0x99000000), Colors.transparent],
+              stops: [0.0, 0.7, 1.0],
             ),
-            // 2. 下层：控制按钮行（左侧播放键+双行堆叠时间，右侧倍速、画幅、旋转、全屏）
-            //
-            // 拖动进度条期间整行隐藏（maintainSize 保留占位以稳定几何）：此刻用户要的是
-            // 「只有一条进度条 + 缓存条」，播放键、倍速、画幅这些都属于「其他的」。
-            Visibility(
-              visible: !controller.isScrubbing.value,
-              maintainSize: true,
-              maintainAnimation: true,
-              maintainState: true,
-              child: Padding(
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // 1. 上层：全宽水平进度条（对齐图2：独立位于按钮上方，浅蓝紫游标与轨道）
+              Padding(
+                padding: EdgeInsets.symmetric(horizontal: fs ? insetH : 12),
+                child: Obx(() {
+                  final hasDuration = controller.duration.value > Duration.zero;
+                  final totalDur = hasDuration
+                      ? controller.duration.value
+                      : const Duration(seconds: 1);
+                  // 拖动进度条时位置由手指决定，优先读 scrubPosition。
+                  final currentPos = controller.isScrubbing.value
+                      ? controller.scrubPosition.value
+                      : controller.isSeeking.value
+                      ? controller.seekPreviewPosition.value
+                      : (hasDuration ? controller.position.value : Duration.zero);
+                  final currentBuffered = hasDuration
+                      ? controller.buffered.value
+                      : Duration.zero;
+
+                  final emphasized =
+                      controller.isSeeking.value || controller.isScrubbing.value;
+                  return FrameScrubBar(
+                    progress: currentPos,
+                    buffered: currentBuffered,
+                    total: totalDur,
+                    frameRate: controller.scrubFrameRate,
+                    progressBarColor: AppTheme.playerAccent,
+                    baseBarColor: emphasized
+                        ? const Color(0x8C000000)
+                        : Colors.white24,
+                    bufferedBarColor: emphasized
+                        ? const Color(0x8CFFFFFF)
+                        : Colors.white24,
+                    thumbColor: Colors.transparent,
+                    thumbGlowColor: Colors.transparent,
+                    thumbRadius: 0.0,
+                    thumbGlowRadius: 0.0,
+                    barHeight: emphasized ? 4.0 : 2.5,
+                    onScrubStart: controller.beginScrub,
+                    onScrubUpdate: controller.updateScrub,
+                    onScrubEnd: (at) => controller.endScrub(),
+                  );
+                }),
+              ),
+              // 2. 下层：控制按钮行（左侧播放键+双行堆叠时间，右侧倍速、画幅、旋转、全屏）
+              //
+              // 拖动进度条期间整行隐藏（maintainSize 保留占位以稳定几何）：此刻用户要的是
+              // 「只有一条进度条 + 缓存条」，播放键、倍速、画幅这些都属于「其他的」。
+              Obx(
+                () => Visibility(
+                  visible: !controller.isScrubbing.value,
+                  maintainSize: true,
+                  maintainAnimation: true,
+                  maintainState: true,
+                  child: Padding(
                 padding: EdgeInsets.only(left: fs ? insetH - 4 : 4, right: fs ? insetH : 8, bottom: fs ? 6 : 2),
                 child: Row(
                   children: [
@@ -1200,11 +1184,13 @@ class _PlayerViewState extends State<PlayerView> {
                   ],
                 ),
               ),
+              ),
             ),
           ],
         ),
       );
       }),
+      ),
     );
   }
 
@@ -1232,8 +1218,7 @@ class _PlayerViewState extends State<PlayerView> {
               ? (bufferedMs / totalMs).clamp(0.0, 1.0)
               : 0.0;
 
-          final isControlsVisible =
-              controller.showControls.value && !isSeeking && !isScrubbing;
+          final isControlsVisible = controller.showControls.value;
           // 拖动控制栏那条进度条时由它自己承担显示；亮度/音量 HUD 期间保持纯净。
           final isHudActive =
               isScrubbing ||

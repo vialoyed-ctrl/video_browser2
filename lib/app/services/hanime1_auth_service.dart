@@ -15,6 +15,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/app_logger.dart';
 import 'hanime1_web_session.dart';
+import 'smart_preload_service.dart';
 
 class Hanime1AuthService extends GetxService {
   Hanime1AuthService({Dio? dio}) : _dioInstance = dio;
@@ -465,6 +466,10 @@ class Hanime1AuthService extends GetxService {
   }) {
     _sessionVersion++;
     _browserSession = browser ? Hanime1WebSession() : null;
+    if (browser) {
+      SmartPreloadService.instance.onAppBackgrounded = () =>
+          unawaited(_browserSession?.park());
+    }
     _cookies
       ..clear()
       ..addAll(candidate);

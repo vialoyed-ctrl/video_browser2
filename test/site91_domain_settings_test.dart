@@ -9,8 +9,8 @@ void main() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
   });
 
-  test('keeps only the requested fixed primary domain', () {
-    expect(Site91Source.defaultDomains, <String>['https://www.91porny.com']);
+  test('keeps the two currently configured built-in domains', () {
+    expect(Site91Source.defaultDomains, <String>['https://www.91tanhua189.sbs', 'https://www.91porny.com']);
   });
 
   test('migrates removed built-in mirrors to the primary domain', () async {
@@ -21,9 +21,7 @@ void main() {
 
     expect(await source.restoreSelectedDomain(), isTrue);
     expect(source.currentBaseUrl, Site91Source.defaultDomains.first);
-    expect(await source.loadCustomDomains(), <String>[
-      'https://www.91tanhua189.sbs',
-    ]);
+    expect(await source.loadCustomDomains(), isEmpty);
     final prefs = await SharedPreferences.getInstance();
     expect(
       prefs.getString('site91_custom_base_url'),
@@ -39,12 +37,10 @@ void main() {
 
     expect(await source.restoreSelectedDomain(), isTrue);
     expect(source.currentBaseUrl, 'https://www.91porny.com');
-    expect(await source.loadCustomDomains(), <String>[
-      'https://www.91tanhua189.sbs',
-    ]);
+    expect(await source.loadCustomDomains(), isEmpty);
   });
 
-  test('migrates the former mirror to a removable custom domain', () async {
+  test('keeps the promoted mirror as a built-in domain', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{
       'site91_custom_base_url': 'https://www.91tanhua189.sbs',
     });
@@ -52,12 +48,10 @@ void main() {
 
     expect(await source.restoreSelectedDomain(), isTrue);
     expect(source.currentBaseUrl, 'https://www.91tanhua189.sbs');
-    expect(await source.loadCustomDomains(), <String>[
-      'https://www.91tanhua189.sbs',
-    ]);
+    expect(await source.loadCustomDomains(), isEmpty);
 
     await source.saveDomainConfiguration(
-      Site91Source.defaultDomains.single,
+      Site91Source.defaultDomains.first,
       customDomains: const <String>[],
     );
     expect(await Site91Source().loadCustomDomains(), isEmpty);

@@ -63,9 +63,15 @@ class Site91Source implements VideoSource {
   /// [baseUrl] 留空表示「尚未选择域名」——由用户在选择对话框里显式指定
   /// （见 [setBaseUrl] / [restoreSelectedDomain]）。刻意不预设候选域名：
   /// 「谁先探测通过就用谁」的结果取决于当时的网络环境，在用户手机上并不可靠。
-  Site91Source({String? baseUrl, Dio? dio})
-    : _baseUrl = _cleanBaseUrl(baseUrl ?? ''),
-      _dio = dio ?? _createDio();
+  Site91Source({
+    String? baseUrl,
+    Dio? dio,
+    Future<VideoDetail> Function(String detailUrl, String html, String? preExtractedStreamUrl)? detailParser,
+  }) : _baseUrl = _cleanBaseUrl(baseUrl ?? ''),
+       _dio = dio ?? _createDio(),
+       _detailParser = detailParser;
+
+  final Future<VideoDetail> Function(String detailUrl, String html, String? preExtractedStreamUrl)? _detailParser;
 
   /// 永久保留的域名。
   ///
@@ -80,6 +86,7 @@ class Site91Source implements VideoSource {
   ///   3. 详情页存在三种模板 `/video/view/`、`/vod/view/`、`/videos/view/`，
   ///      前两者给 m3u8，第三者给 mp4。
   static const List<String> defaultDomains = <String>[
+    'https://www.91tanhua189.sbs',
     'https://www.91porny.com',
   ];
 
@@ -595,34 +602,6 @@ class Site91Source implements VideoSource {
   ///
   /// 内置域名只剩 `www.91porny.com` 一个，它一旦失效这条链就再也找不到候选 ——
   /// 所以这里接上发布页发现（[discoverWorkingDomain]），让自动切换重新有意义。
-  /// 发现过程不经过 [_request]，不会与调用方形成递归。
-  Future<String?>? _domainDiscoveryFuture;
-
-  Future<String?> _findReachableDomain(Set<String> exclude) {
-    final existing = _domainDiscoveryFuture;
-    if (existing != null) return existing;
-    final task = _findReachableDomainCore(exclude);
-    _domainDiscoveryFuture = task;
-    return task.whenComplete(() {
-      if (identical(_domainDiscoveryFuture, task)) {
-        _domainDiscoveryFuture = null;
-      }
-    });
-  }
-
-  Future<String?> _findReachableDomainCore(Set<String> exclude) async {
-    for (final domain in defaultDomains) {
-      if (exclude.contains(domain)) continue;
-      if (await probeDomain(domain)) return domain;
-    }
-    final discovered = await discoverWorkingDomain(exclude: exclude);
-    if (discovered.found) {
-      AppLogger.i('Site91', '发布页发现可用域名: ${discovered.domain}');
-      return discovered.domain;
-    }
-    return null;
-  }
-
   /// Cloudflare 质询 / 访问验证页的特征判定。
   ///
   /// 关键：这类页面并不总带 4xx/5xx，也可能以 **200** 返回，故必须同时做内容特征判定。
@@ -1339,33 +1318,11 @@ class Site91Source implements VideoSource {
       headers['Cookie'] = _cookieHeader();
     }
 
-    Response<String> response;
-    try {
-      response = await _dio.get<String>(
-        url,
-        options: Options(responseType: ResponseType.plain, headers: headers),
-      );
-    } on DioException catch (e) {
-      // 仅对连接/超时/未知网络异常触发备用域名探测，避免非网络错误引发探测风暴。
-      final shouldSwitch =
-          e.type == DioExceptionType.connectionTimeout ||
-          e.type == DioExceptionType.sendTimeout ||
-          e.type == DioExceptionType.receiveTimeout ||
-          e.type == DioExceptionType.connectionError ||
-          e.type == DioExceptionType.unknown;
-      if (!shouldSwitch) rethrow;
-      final previous = _baseUrl;
-      AppLogger.w('Site91', '请求失败 ($e)，尝试自动切换备用域名重试...');
-      final newDomain = await _findReachableDomain(tried);
-      if (newDomain != null) {
-        _baseUrl = newDomain;
-        _hasTestedDomain = true;
-        unawaited(_persistDomain(newDomain));
-        _notifyDomainChanged(previous, automatic: true);
-        return _request(url.replaceFirst(previous, newDomain), tried);
-      }
-      rethrow;
-    }
+    // 始终保持用户当前选择的域名，请求失败直接向上抛出，不自动切换路线。
+    final response = await _dio.get<String>(
+      url,
+      options: Options(responseType: ResponseType.plain, headers: headers),
+    );
 
     _saveCookies(response.headers);
     AppLogger.d(
@@ -1437,17 +1394,7 @@ class Site91Source implements VideoSource {
         }
       }
 
-      // 若当前域名依然受阻，自动切到其它候选域名（会通过 [onDomainChanged] 告知用户）。
-      final blocked = _baseUrl;
-      final alt = await _findReachableDomain(tried);
-      if (alt != null) {
-        AppLogger.i('Site91', '当前域名受限，自动切换到: $alt');
-        _baseUrl = alt;
-        _hasTestedDomain = true;
-        unawaited(_persistDomain(alt));
-        _notifyDomainChanged(blocked, automatic: true);
-        return _request(url.replaceFirst(blocked, alt), tried);
-      }
+      // 始终保持用户当前选择的域名，受限时直接抛出错误而不自动切换路线。
 
       // 质询未能解除：一律抛错，绝不能把验证页当作正常内容返回。
       //
@@ -1771,7 +1718,7 @@ class Site91Source implements VideoSource {
     r'''https?://[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*''',
     caseSensitive: false,
   );
-  static final RegExp _paginationItemsRegex = RegExp(r'共计\s*(\d+)\s*个视频');
+  static final RegExp _paginationItemsRegex = RegExp(r'共计\s*([\d,]+)\s*个视频');
   static final RegExp _paginationPageRegex = RegExp(r'第\s*(\d+)\s*/\s*(\d+)\s*页');
   static final RegExp _paginationHrefRegex = RegExp(r'[?&]page=(\d+)');
   static final RegExp _leadingTimeRegex = RegExp(r'^\d{1,2}:\d{2}');
@@ -2002,7 +1949,7 @@ class Site91Source implements VideoSource {
     if (summaryText != null && summaryText.isNotEmpty) {
       final itemsMatch = _paginationItemsRegex.firstMatch(summaryText);
       if (itemsMatch != null) {
-        totalItems = int.tryParse(itemsMatch.group(1)!) ?? 0;
+        totalItems = int.tryParse(itemsMatch.group(1)!.replaceAll(',', '')) ?? 0;
       }
 
       final pageMatch = _paginationPageRegex.firstMatch(summaryText);
@@ -2266,7 +2213,10 @@ class Site91Source implements VideoSource {
   Future<VideoDetail?> waitForDetailEnrichment(String videoIdOrUrl) async {
     final detailUrl = rebaseUrl(_resolveUrl(videoIdOrUrl));
     final job = _detailEnrichmentJobs[detailUrl];
-    if (job != null) return job;
+    if (job != null) {
+      final detail = await job;
+      return identical(_detailCache[detailUrl], detail) ? detail : null;
+    }
     return _detailCache[detailUrl];
   }
 
@@ -2363,12 +2313,14 @@ class Site91Source implements VideoSource {
           ],
         );
         _rememberDetail(detailUrl, quickDetail);
-        final enrichment = _parseDetailHtml(detailUrl, html, quickStreamUrl);
+        final enrichment = (_detailParser ?? _parseDetailHtml)(detailUrl, html, quickStreamUrl);
         _detailEnrichmentJobs[detailUrl] = enrichment;
         unawaited(() async {
           try {
             final enriched = await enrichment;
-            _rememberDetail(detailUrl, enriched);
+            if (identical(_detailCache[detailUrl], quickDetail)) {
+              _rememberDetail(detailUrl, enriched);
+            }
           } catch (e, stack) {
             AppLogger.e('Site91', '后台补充详情异常: $e', e, stack);
           } finally {

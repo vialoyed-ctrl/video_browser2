@@ -9,16 +9,30 @@ import 'package:get/get.dart';
 
 import '../pornhub_controller.dart';
 
-class PornHubLoginForm extends StatelessWidget {
+class PornHubLoginForm extends StatefulWidget {
   const PornHubLoginForm({super.key});
+
+  @override
+  State<PornHubLoginForm> createState() => _PornHubLoginFormState();
+}
+
+class _PornHubLoginFormState extends State<PornHubLoginForm> {
+  final TextEditingController email = TextEditingController();
+  final TextEditingController password = TextEditingController();
+  final TextEditingController cookie = TextEditingController();
+
+  @override
+  void dispose() {
+    email.dispose();
+    password.dispose();
+    cookie.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final ctrl = PornHubController.to;
-    final email = TextEditingController();
-    final password = TextEditingController();
-    final cookie = TextEditingController();
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 24, 20, 28),

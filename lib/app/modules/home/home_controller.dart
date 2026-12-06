@@ -49,7 +49,8 @@ class HomeController extends GetxController {
     const catKey = 'site91md_categories_v1';
     if (site91mdCategories.isEmpty) {
       final snap = await DiskJsonSnapshotCache.instance.readJson(catKey);
-      if (generation == _navigationGeneration && snap != null && snap['cats'] is List) {
+      if (isClosed || generation != _navigationGeneration || !identical(source, _source.value)) return;
+      if (snap != null && snap['cats'] is List) {
         final cached = (snap['cats'] as List)
             .whereType<Map>()
             .map((m) => VideoCategory(id: (m['id'] ?? '').toString(), name: (m['n'] ?? '').toString(), path: (m['p'] ?? '').toString()))
@@ -62,7 +63,7 @@ class HomeController extends GetxController {
     site91mdCategoriesError.value = null;
     try {
       await source.fetchCategories(refresh: refresh);
-      if (generation != _navigationGeneration || !identical(source, _source.value)) return;
+      if (isClosed || generation != _navigationGeneration || !identical(source, _source.value)) return;
       final fresh = source.categoriesForChannel(ChannelType.video);
       site91mdCategories.assignAll(fresh);
       if (fresh.isNotEmpty) {
@@ -71,11 +72,11 @@ class HomeController extends GetxController {
         }));
       }
     } catch (e) {
-      if (generation == _navigationGeneration && site91mdCategories.isEmpty) {
+      if (!isClosed && generation == _navigationGeneration && site91mdCategories.isEmpty) {
         site91mdCategoriesError.value = '栏目加载失败：$e';
       }
     } finally {
-      if (generation == _navigationGeneration) {
+      if (!isClosed && generation == _navigationGeneration) {
         loadingSite91mdCategories.value = false;
       }
     }
@@ -191,12 +192,17 @@ class HomeController extends GetxController {
   void switchChannel(ChannelType channel, [VideoCategory? category]) {
     currentChannel.value = channel;
     currentCategory.value = category ?? defaultCategoryFor(channel);
+    _seenVideoIds.clear();
+    _page = 1;
+    currentPage.value = 1;
+    paging.recordSuccess(append: false);
     final mem = DiskJsonSnapshotCache.instance.peekMemory(_homeSnapKey());
     if (mem != null && mem['items'] is List && (mem['items'] as List).isNotEmpty) {
       final cached = (mem['items'] as List)
           .whereType<Map>()
           .map((e) => DiskJsonSnapshotCache.decodeCompactVideo(Map<String, dynamic>.from(e)))
           .toList(growable: false);
+      _seenVideoIds.addAll(cached.map((v) => v.id));
       videos.assignAll(cached);
     } else {
       videos.clear();
@@ -232,7 +238,8 @@ class HomeController extends GetxController {
     final snapKey = page == 1 ? _homeSnapKey() : null;
     if (snapKey != null && videos.isEmpty) {
       final snap = await DiskJsonSnapshotCache.instance.readJson(snapKey);
-      if (!isClosed && paging.isCurrent(generation) && snap != null && snap['items'] is List) {
+      if (isClosed || !paging.isCurrent(generation)) return;
+      if (snap != null && snap['items'] is List) {
         final cached = (snap['items'] as List)
             .whereType<Map>()
             .map((e) => DiskJsonSnapshotCache.decodeCompactVideo(Map<String, dynamic>.from(e)))
@@ -356,7 +363,7 @@ class HomeController extends GetxController {
     required bool isNewPage,
     required int generation,
   }) {
-    if (items.isEmpty) return;
+    if (items.isEmpty || !PreloadService.instance.isPreloadEnabled) return;
     final sample = items.take(4).toList(growable: false);
     Future<void>.delayed(const Duration(milliseconds: 1200), () {
       if (isClosed || !paging.isCurrent(generation)) return;
@@ -389,14 +396,13 @@ class HomeController extends GetxController {
     loadingKeywords.value = true;
     try {
       final kws = await source.fetchHotKeywords();
-      if (generation != _keywordGeneration) return;
+      if (isClosed || generation != _keywordGeneration) return;
       hotKeywords.assignAll(kws);
     } catch (_) {
-      if (generation != _keywordGeneration) return;
-      // 降级使用内置
+      if (isClosed || generation != _keywordGeneration) return;
       hotKeywords.assignAll(Site91Source.defaultHotKeywords);
     } finally {
-      if (generation == _keywordGeneration) loadingKeywords.value = false;
+      if (!isClosed && generation == _keywordGeneration) loadingKeywords.value = false;
     }
   }
 

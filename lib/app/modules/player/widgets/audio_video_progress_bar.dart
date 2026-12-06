@@ -166,6 +166,8 @@ class _RenderProgressBar extends RenderBox {
   _EagerHorizontalDragGestureRecognizer? _drag;
   late double _thumbValue;
   bool _userIsDraggingThumb = false;
+  double? _dragStartDx;
+  bool _dragExceededSlop = false;
 
   int _progress;
   int get progress => _progress;
@@ -307,11 +309,20 @@ class _RenderProgressBar extends RenderBox {
 
   void _handleDragStart(DragStartDetails details) {
     _userIsDraggingThumb = true;
+    _dragStartDx = details.localPosition.dx;
+    _dragExceededSlop = false;
     _updateThumbPosition(details.localPosition);
     _onDragStart?.call(_currentThumbDurationInMilliseconds());
   }
 
   void _handleDragUpdate(DragUpdateDetails details) {
+    if (!_dragExceededSlop) {
+      final startDx = _dragStartDx ?? details.localPosition.dx;
+      if ((details.localPosition.dx - startDx).abs() < kTouchSlop) {
+        return;
+      }
+      _dragExceededSlop = true;
+    }
     _updateThumbPosition(details.localPosition);
     _onDragUpdate?.call(_currentThumbDurationInMilliseconds());
   }
@@ -336,6 +347,8 @@ class _RenderProgressBar extends RenderBox {
 
   void _finishDrag() {
     _userIsDraggingThumb = false;
+    _dragStartDx = null;
+    _dragExceededSlop = false;
     markNeedsPaint();
   }
 

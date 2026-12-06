@@ -22,6 +22,7 @@ final class SharedOkHttpClient {
   private static final int WRITE_TIMEOUT_SECONDS = 15;
 
   private static volatile OkHttpClient instance;
+  private static volatile OkHttpClient preloadInstance;
 
   private SharedOkHttpClient() {}
 
@@ -51,6 +52,37 @@ final class SharedOkHttpClient {
       }
     }
     return client;
+  }
+
+  @NonNull
+  static OkHttpClient getPreloadInstance() {
+    OkHttpClient client = preloadInstance;
+    if (client == null) {
+      synchronized (SharedOkHttpClient.class) {
+        client = preloadInstance;
+        if (client == null) {
+          Dispatcher preloadDispatcher = new Dispatcher();
+          preloadDispatcher.setMaxRequests(16);
+          preloadDispatcher.setMaxRequestsPerHost(4);
+          client = getInstance().newBuilder().dispatcher(preloadDispatcher).build();
+          preloadInstance = client;
+        }
+      }
+    }
+    return client;
+  }
+
+  @NonNull
+  static OkHttpDataSource.Factory createPreloadFactory(
+      @NonNull Map<String, String> headers, @Nullable String userAgent) {
+    OkHttpDataSource.Factory factory = new OkHttpDataSource.Factory(getPreloadInstance());
+    if (userAgent != null && !userAgent.isEmpty()) {
+      factory.setUserAgent(userAgent);
+    }
+    if (!headers.isEmpty()) {
+      factory.setDefaultRequestProperties(headers);
+    }
+    return factory;
   }
 
   @NonNull

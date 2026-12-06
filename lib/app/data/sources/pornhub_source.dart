@@ -209,12 +209,14 @@ class PornHubSource implements VideoSource {
   static const String requestFailureMessage = '网络请求失败，请检查网络后重试';
   static const String verificationFailureMessage = '站点要求浏览器验证，请打开站点网页';
   static const String forbiddenFailureMessage = '站点拒绝了请求（HTTP 403）';
+  static const String rateLimitFailureMessage = '请求过于频繁，请稍后再试';
+  static const String loginRequiredMessage = '请先登录 PornHub';
 
   static bool isSiteAccessError(String? message) =>
       message == verificationFailureMessage || message == forbiddenFailureMessage;
 
   static bool isRequestFailure(String? message) =>
-      message == requestFailureMessage || isSiteAccessError(message);
+      message == requestFailureMessage || message == rateLimitFailureMessage || message == loginRequiredMessage || isSiteAccessError(message);
   static const String defaultUserAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
   static const String playbackUserAgent =
@@ -998,6 +1000,7 @@ class PornHubSource implements VideoSource {
     bool anonymous = true,
     bool allowEmpty = false,
     String? playbackAgent,
+    bool requireAuthenticatedPage = false,
   }) async {
     _ensureAccountSession();
     final account = _currentAccountStamp;
@@ -1057,6 +1060,9 @@ class PornHubSource implements VideoSource {
           final location = resp.headers.value('location');
           if (location == null || redirect == 3) return (html: null, accessError: null);
           requestUrl = Uri.parse(requestUrl).resolve(location).toString();
+          if (requireAuthenticatedPage && Uri.parse(requestUrl).path.toLowerCase().contains('login')) {
+            return (html: null, accessError: loginRequiredMessage);
+          }
           if (!isAllowedPageUrl(requestUrl)) {
             AppLogger.w('PornHub', '拒绝跳转到非本站地址: ${_safeUrlLabel(requestUrl)}');
             return (html: null, accessError: null);
@@ -1075,7 +1081,7 @@ class PornHubSource implements VideoSource {
             data.contains('leastFactor') &&
             data.contains('document.cookie')) {
           AppLogger.w('PornHub', '当前网络节点触发站点验证页: $safeLabel');
-          if (!retriedVerification &&
+          if (!retriedVerification && !requireAuthenticatedPage &&
               guestWebViewAllowed &&
               !playback &&
               cancelToken?.isCancelled != true) {
@@ -1103,8 +1109,16 @@ class PornHubSource implements VideoSource {
           AppLogger.w('PornHub', 'HTTP $status，按失败处理: $safeLabel');
           return (
             html: null,
-            accessError: status == 403 ? forbiddenFailureMessage : null,
+            accessError: status == 403 ? forbiddenFailureMessage : status == 429 ? rateLimitFailureMessage : (requireAuthenticatedPage && status == 401) ? loginRequiredMessage : null,
           );
+        }
+        if (requireAuthenticatedPage && data != null) {
+          final lower = data.toLowerCase();
+          if (lower.contains('cf-chl-') ||
+              lower.contains('just a moment') ||
+              lower.contains('verify you are human')) {
+            return (html: null, accessError: verificationFailureMessage);
+          }
         }
         if (data == null || (data.isEmpty && !allowEmpty)) {
           return (html: null, accessError: null);
@@ -1189,11 +1203,13 @@ class PornHubSource implements VideoSource {
       final html = response.html;
       if (html == null) return _failedPage(page, response.accessError);
       final items = await _runParseCardsSliced(html);
+      final hasNext = items.isNotEmpty && _hasNextListPage(html, page);
+      final totalPages = _parsePaginationTotalPages(html, page, hasNext: hasNext);
       final result = VideoPage(
         items: items,
         page: page,
-        hasMore: items.isNotEmpty,
-        totalPages: page + 1,
+        hasMore: hasNext,
+        totalPages: totalPages,
         totalItems: items.length,
         summary: items.isEmpty ? emptySummary : null,
       );
@@ -1820,12 +1836,20 @@ class PornHubSource implements VideoSource {
       return _parseCardsSliced(stripped);
     });
     final hasNext = items.isNotEmpty && _hasNextListPage(html, page);
+    final parsedTotal = _parseTotalItems(html);
+    final totalPages = _parsePaginationTotalPages(
+      html,
+      page,
+      hasNext: hasNext,
+      totalItems: parsedTotal,
+      pageSize: items.isNotEmpty ? items.length : 36,
+    );
     return VideoPage(
       items: items,
       page: page,
       hasMore: hasNext,
-      totalPages: hasNext ? page + 1 : page,
-      totalItems: _parseTotalItems(html) ?? items.length,
+      totalPages: totalPages,
+      totalItems: parsedTotal ?? items.length,
     );
   }
 
@@ -2135,9 +2159,15 @@ class PornHubSource implements VideoSource {
     return int.tryParse((m.group(1) ?? m.group(2))!.replaceAll(',', ''));
   }
 
-  /// Subscription videos are aggregated from visitor creator pages.
-  Future<VideoPage> fetchSubscriptionsFeed({int page = 1}) async =>
-      const VideoPage.empty();
+  /// 当前账号的官网订阅视频流；按站点页码加载，不抓取创作者主页。
+  Future<VideoPage> fetchSubscriptionsFeed({int page = 1}) {
+    if (!Get.isRegistered<PornHubAuthService>() ||
+        !PornHubAuthService.to.isLoggedIn.value) {
+      return Future.value(_failedPage(page, loginRequiredMessage));
+    }
+    return _fetchList('/subscriptions', page,
+        authenticated: true, requireAuthenticatedPage: true);
+  }
 
   /// 由创作者主页路径推出其「视频列表」路径。**model 与 pornstar 不一样**（实测）：
   ///
@@ -2190,15 +2220,24 @@ class PornHubSource implements VideoSource {
     if (html == null) return _failedPage(page, response.accessError);
     final items = await Isolate.run(() => _parseClipsSliced(html));
     if (items.isEmpty && _isUnavailableListPage(html)) return _failedPage(page);
+    final hasNext = _hasNextListPage(html, page);
+    final clipTotal = _parseClipTotal(html);
+    final totalPages = _parsePaginationTotalPages(
+      html,
+      page,
+      hasNext: hasNext,
+      totalItems: clipTotal,
+      pageSize: items.isNotEmpty ? items.length : 36,
+    );
     return VideoPage(
       items: items,
       page: page,
       // 切片页的下一页链接形态不稳定，按「本页有条目即可能还有下一页」判断，
       // 由调用方在拿到空页时自然停住。
-      hasMore: _hasNextListPage(html, page),
-      totalPages: _hasNextListPage(html, page) ? page + 1 : page,
+      hasMore: hasNext,
+      totalPages: totalPages,
       // 页面文案「显示1-N个，共有M个」里的 M 是权威总数，取不到则回退 0。
-      totalItems: _parseClipTotal(html) ?? 0,
+      totalItems: clipTotal ?? 0,
     );
   }
 
@@ -2320,20 +2359,22 @@ class PornHubSource implements VideoSource {
     String path,
     int page, {
     bool authenticated = false,
+    bool requireAuthenticatedPage = false,
   }) async {
     final response = await _getHtmlResult(
       _pageUrl(path, page),
       anonymous: !authenticated,
+      requireAuthenticatedPage: requireAuthenticatedPage,
     );
     final html = response.html;
     if (html == null) return _failedPage(page, response.accessError);
-    final parsed = await Isolate.run(() => _parseListPageInIsolate(html, page));
+    final parsed = await Isolate.run(() => _parseListPageInIsolate(html, page, officialSubscription: requireAuthenticatedPage));
     if (parsed.unavailable) return _failedPage(page);
     return VideoPage(
       items: parsed.items,
       page: page,
       hasMore: parsed.hasNext,
-      totalPages: parsed.hasNext ? page + 1 : page,
+      totalPages: parsed.totalPages,
       totalItems: parsed.totalItems,
     );
   }
@@ -2342,26 +2383,72 @@ class PornHubSource implements VideoSource {
     List<VideoItem> items,
     bool unavailable,
     bool hasNext,
+    int totalPages,
     int totalItems,
   })
-  _parseListPageInIsolate(String html, int page) {
+  _parseListPageInIsolate(String html, int page, {bool officialSubscription = false}) {
     final items = _parseCardsSliced(html);
     if (items.isEmpty && _isUnavailableListPage(html)) {
       return (
         items: const <VideoItem>[],
         unavailable: true,
         hasNext: false,
+        totalPages: page,
         totalItems: 0,
       );
     }
-    final hasNext = items.isNotEmpty && _hasNextListPage(html, page);
+    final hasNext = items.isNotEmpty && (officialSubscription ? _hasNextSubscriptionPage(html, page) : _hasNextListPage(html, page));
     final totalItems = _parseTotalItems(html) ?? 0;
+    final totalPages = _parsePaginationTotalPages(
+      html,
+      page,
+      hasNext: hasNext,
+      totalItems: totalItems > 0 ? totalItems : null,
+      pageSize: items.isNotEmpty ? items.length : 36,
+    );
     return (
       items: items,
       unavailable: false,
       hasNext: hasNext,
+      totalPages: totalPages,
       totalItems: totalItems,
     );
+  }
+
+  static int _parsePaginationTotalPages(
+    String html,
+    int currentPage, {
+    required bool hasNext,
+    int? totalItems,
+    int pageSize = 36,
+  }) {
+    var total = currentPage;
+    final lower = html.toLowerCase();
+    var pagStart = lower.lastIndexOf('pagination3');
+    if (pagStart == -1) pagStart = lower.lastIndexOf('class="pagination');
+    if (pagStart == -1) pagStart = lower.lastIndexOf('pagination');
+    if (pagStart != -1) {
+      final end = (pagStart + 12000) < html.length ? pagStart + 12000 : html.length;
+      final slice = html.substring(pagStart, end);
+      for (final m in RegExp(r'[?&](?:amp;)?page=(\d+)', caseSensitive: false).allMatches(slice)) {
+        final p = int.tryParse(m.group(1) ?? '');
+        if (p != null && p > total && p <= 100000) total = p;
+      }
+      for (final m in RegExp(r'<li[^>]*class\s*=\s*[\x22\x27][^\x22\x27]*(?:page_number|page_current)[^\x22\x27]*[\x22\x27][^>]*>[\s\S]{0,200}?>\s*(\d{1,6})\s*<', caseSensitive: false).allMatches(slice)) {
+        final p = int.tryParse(m.group(1) ?? '');
+        if (p != null && p > total && p <= 100000) total = p;
+      }
+    }
+    if (hasNext && currentPage == 1 && totalItems != null && totalItems > 0 && pageSize > 0) {
+      final byItems = (totalItems / pageSize).ceil();
+      if (byItems > total) total = byItems;
+    }
+    if (hasNext && total <= currentPage) {
+      total = currentPage + 1;
+    } else if (!hasNext && total > currentPage) {
+      total = currentPage;
+    }
+    return total;
   }
 
   /// 解析列表页上的「显示最多 N 个视频」总数（数字可能带千分位逗号）。
@@ -2382,6 +2469,21 @@ class PornHubSource implements VideoSource {
     ).hasMatch(html);
   }
 
+  static bool _hasNextSubscriptionPage(String html, int page) {
+    final hrefs = RegExp(r'''href\s*=\s*["']([^"']+)["']''', caseSensitive: false);
+    for (final match in hrefs.allMatches(html)) {
+      final href = match.group(1)!.replaceAll('&amp;', '&');
+      final uri = Uri.tryParse(href);
+      if (uri == null) continue;
+      final resolved = Uri.parse('$baseUrl/subscriptions').resolveUri(uri);
+      if (isAllowedPageUrl(resolved.toString()) &&
+          (resolved.path == '/subscriptions' || resolved.path == '/subscriptions/') &&
+          resolved.queryParameters['page'] == '${page + 1}') {
+        return true;
+      }
+    }
+    return false;
+  }
   static bool _isUnavailableListPage(String html) {
     final lower = html.toLowerCase();
     if (lower.contains('just a moment') ||
@@ -2786,14 +2888,15 @@ class PornHubSource implements VideoSource {
     final loaded = counts.entries
         .where((e) => e.key <= page)
         .fold<int>(0, (n, e) => n + e.value);
+    final computedTotalPages = detail.videos.isEmpty || detail.playlist.videoCount <= 0
+        ? 1
+        : (detail.playlist.videoCount / detail.videos.length).ceil();
     return VideoPage(
       items: videos,
       page: page,
       totalItems: detail.playlist.videoCount,
-      hasMore: videos.isNotEmpty && (loaded < detail.playlist.videoCount),
-      totalPages: detail.videos.isEmpty
-          ? 1
-          : (detail.playlist.videoCount / detail.videos.length).ceil(),
+      hasMore: videos.isNotEmpty && (loaded < detail.playlist.videoCount) && page < computedTotalPages,
+      totalPages: computedTotalPages,
     );
   }
 
@@ -2810,16 +2913,19 @@ class PornHubSource implements VideoSource {
       return (ok: false, message: '账号已切换，请重试');
     }
     final raw = remove ? detail.removeUrl : detail.addUrl;
-    final uri = Uri.parse(baseUrl).resolve(raw);
-    if (raw.isEmpty ||
-        !isAllowedPageUrl(uri.toString()) ||
-        !uri.path.startsWith('/api/v1/playlist/')) {
+    final parsedPid = int.tryParse(id);
+    if (raw.isEmpty || (!remove && parsedPid == null)) {
       return (ok: false, message: '无法取得片单收藏接口');
     }
     try {
+      final uri = Uri.parse(baseUrl).resolve(raw);
+      if (!isAllowedPageUrl(uri.toString()) ||
+          !uri.path.startsWith('/api/v1/playlist/')) {
+        return (ok: false, message: '无法取得片单收藏接口');
+      }
       final response = await _mediaDio.request<String>(
         uri.toString(),
-        data: remove ? null : {'pid': int.parse(id), 'token': detail.token},
+        data: remove ? null : {'pid': parsedPid, 'token': detail.token},
         options: Options(
           method: remove ? 'DELETE' : 'POST',
           contentType: Headers.jsonContentType,

@@ -343,7 +343,7 @@ class _SearchViewState extends State<SearchView> {
                     ),
 
                     // 2. 官方 5 维筛选卡片（TaiAV 暂不支持多维筛选，隐藏避免无效按钮）
-                    if (SourceRegistry.defaultSource.id != 'taiav')
+                    if (!controller.isTaiAv)
                       SliverToBoxAdapter(
                         child: _buildOfficialFilterCard(context),
                       ),

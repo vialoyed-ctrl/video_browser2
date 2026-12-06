@@ -842,6 +842,9 @@ class AppDrawer extends StatelessWidget {
           ],
         );
       },
-    );
+    ).whenComplete(() {
+      emailCtrl.dispose();
+      pwdCtrl.dispose();
+    });
   }
 }

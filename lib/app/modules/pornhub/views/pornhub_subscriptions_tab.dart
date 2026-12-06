@@ -560,6 +560,14 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
         _feedScroll.position.extentAfter > 700) {
       return;
     }
+    // 官网订阅流须由用户向下滚动触发，首屏短列表不自动连翻。
+    if (_ctrl.selectedCreator.value == PornHubController.allSubs &&
+        _ctrl.selectedMediaType.value == PornHubMediaType.videos &&
+        (_feedScroll.position.maxScrollExtent <= 0 ||
+            _feedScroll.position.pixels <= 0 ||
+            _feedScroll.position.userScrollDirection != ScrollDirection.reverse)) {
+      return;
+    }
     final clips = _ctrl.selectedMediaType.value == PornHubMediaType.clips;
     if (clips) {
       if (_ctrl.clipVideos.isNotEmpty &&
@@ -576,6 +584,12 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
     }
   }
 
+  Future<void> _jumpFeedPage(int page) async {
+    await _ctrl.jumpFeedPage(page);
+    if (mounted && _ctrl.feedError.value == null && _feedScroll.hasClients) {
+      _feedScroll.jumpTo(0);
+    }
+  }
   // -------------------------------------------------------------- 视频区
 
   Widget _buildFeed(BuildContext context) {
@@ -590,7 +604,7 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
       final hasMore = isClips ? _ctrl.clipsHasMore : _ctrl.feedHasMore;
       final onRetry = isClips
           ? () => _ctrl.loadClips(reset: true)
-          : () => _ctrl.loadFeed(reset: true);
+          : _ctrl.retryFeed;
       final creator = _ctrl.selectedCreator.value;
       final sitePath = creator == PornHubController.allSubs
           ? '/subscriptions'
@@ -615,7 +629,7 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
               PornHubErrorBlock(
                 message: error ??
                     (creator == PornHubController.allSubs
-                        ? '请选择一位订阅的创作者'
+                        ? '暂无订阅视频'
                         : isClips ? '暂未获取到切片' : '暂未获取到视频'),
                 onRetry: onRetry,
                 sitePath: sitePath,
@@ -670,7 +684,7 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
                         ? _ctrl.clipVideos.length
                         : _ctrl.feedTotalCount.value;
                     return Text(
-                      '${_ctrl.selectedCreatorName}$countLabel · ${key == PornHubController.allSubs ? '已加载作品按时间排列' : '最新优先'} · 已加载 $loaded 条',
+                      '${_ctrl.selectedCreatorName}$countLabel · ${key == PornHubController.allSubs ? '官网订阅顺序' : '最新优先'} · 已加载 $loaded 条',
                       style: TextStyle(
                         fontSize: 12,
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -689,9 +703,12 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
                 footer: PornHubListFooter(
                   isLoadingMore: loading,
                   currentPage: isClips ? _ctrl.clipsPage : _ctrl.feedPage,
-                  onJump: creator == PornHubController.allSubs && !isClips
-                      ? null
-                      : isClips ? _ctrl.jumpClipsPage : _ctrl.jumpFeedPage,
+                  totalPages: isClips
+                      ? _ctrl.clipsTotalPages.value
+                      : (creator == PornHubController.allSubs
+                          ? _ctrl.officialFeedTotalPages.value
+                          : _ctrl.creatorFeedTotalPages.value),
+                  onJump: isClips ? _ctrl.jumpClipsPage : _jumpFeedPage,
                   hasMore: hasMore,
                   onLoadMore: isClips
                       ? _ctrl.loadMoreClips

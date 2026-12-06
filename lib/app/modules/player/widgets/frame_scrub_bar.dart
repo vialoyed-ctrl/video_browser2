@@ -12,6 +12,8 @@
 /// 控件本身不认识播放器：位置解算与 seek 节流由宿主（`PlayerController`）负责。
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../../core/app_theme.dart';
@@ -77,9 +79,33 @@ class _FrameScrubBarState extends State<FrameScrubBar> {
   /// 拖动期间由控件自己持有的位置。用 `null` 表示「未拖动」。
   Duration? _dragAt;
 
+  /// 松手后短暂保留落点，直到宿主异步 seek 推进到新位置，避免 1 帧回弹。
+  Duration? _pendingReleaseAt;
+  Timer? _releaseHoldTimer;
+
   bool get _dragging => _dragAt != null;
 
-  Duration get _displayed => _dragAt ?? widget.progress;
+  Duration get _displayed => _dragAt ?? _pendingReleaseAt ?? widget.progress;
+
+  @override
+  void didUpdateWidget(covariant FrameScrubBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final pending = _pendingReleaseAt;
+    if (pending != null && widget.progress != oldWidget.progress) {
+      if ((widget.progress - pending).abs() <=
+          const Duration(milliseconds: 1200)) {
+        _releaseHoldTimer?.cancel();
+        _releaseHoldTimer = null;
+        _pendingReleaseAt = null;
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _releaseHoldTimer?.cancel();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -104,9 +130,11 @@ class _FrameScrubBarState extends State<FrameScrubBar> {
               thumbRadius: _dragging
                   ? widget.thumbRadius * 1.25
                   : widget.thumbRadius,
-              thumbGlowRadius: _dragging
-                  ? widget.thumbGlowRadius + 4
-                  : widget.thumbGlowRadius,
+              thumbGlowRadius: widget.thumbGlowRadius <= 0
+                  ? 0.0
+                  : (_dragging
+                      ? widget.thumbGlowRadius + 4
+                      : widget.thumbGlowRadius),
               onDragStart: _handleDragStart,
               onDragUpdate: _handleDragUpdate,
               onDragEnd: _handleDragEnd,
@@ -119,7 +147,12 @@ class _FrameScrubBarState extends State<FrameScrubBar> {
   }
 
   void _handleDragStart(Duration at) {
-    setState(() => _dragAt = at);
+    _releaseHoldTimer?.cancel();
+    _releaseHoldTimer = null;
+    setState(() {
+      _pendingReleaseAt = null;
+      _dragAt = at;
+    });
     widget.onScrubStart?.call(at);
   }
 
@@ -130,7 +163,15 @@ class _FrameScrubBarState extends State<FrameScrubBar> {
 
   void _handleDragEnd() {
     final at = _dragAt ?? widget.progress;
-    setState(() => _dragAt = null);
+    _releaseHoldTimer?.cancel();
+    setState(() {
+      _pendingReleaseAt = at;
+      _dragAt = null;
+    });
+    _releaseHoldTimer = Timer(const Duration(milliseconds: 350), () {
+      if (!mounted || _pendingReleaseAt == null) return;
+      setState(() => _pendingReleaseAt = null);
+    });
     widget.onScrubEnd?.call(at);
   }
 
@@ -179,14 +220,19 @@ class _FrameScrubBarState extends State<FrameScrubBar> {
           ),
           if (fps != null && fps > 0) ...[
             const SizedBox(height: 2),
-            Text(
-              '第 ${(at.inMicroseconds * fps / 1000000.0).round()} 帧'
-              ' / 共 ${(widget.total.inMicroseconds * fps / 1000000.0).round()} 帧',
-              style: const TextStyle(
-                color: AppTheme.playerAccent,
-                fontSize: 10,
-                height: 1.1,
-                fontFeatures: [FontFeature.tabularFigures()],
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                '第 ${(at.inMicroseconds * fps / 1000000.0).round()} 帧'
+                ' / 共 ${(widget.total.inMicroseconds * fps / 1000000.0).round()} 帧',
+                maxLines: 1,
+                softWrap: false,
+                style: const TextStyle(
+                  color: AppTheme.playerAccent,
+                  fontSize: 10,
+                  height: 1.1,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
               ),
             ),
           ],

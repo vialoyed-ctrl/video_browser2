@@ -34,4 +34,20 @@ void main() {
       expect(HlsCacheProxy.parseByteRange('bytes=0-', 0), isNull);
     });
   });
+
+  group('HlsCacheProxy pause and seek controls', () {
+    test('pause, background, and prioritizeSeek are safe when idle or active', () {
+      final proxy = HlsCacheProxy.instance;
+      proxy.setPlaybackPaused(true);
+      proxy.setAppBackgrounded(true);
+      proxy.prioritizeSeek(
+        'test-video',
+        const Duration(seconds: 30),
+        const Duration(minutes: 2),
+      );
+      proxy.setAppBackgrounded(false);
+      proxy.setPlaybackPaused(false);
+      proxy.stopCurrentAcceleration();
+    });
+  });
 }

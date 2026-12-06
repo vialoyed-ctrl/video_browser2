@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_browser/app/modules/hanime1/hanime1_controller.dart';
 import 'package:video_browser/app/modules/hanime1/views/hanime1_ranking_tab.dart';
 import 'package:video_browser/app/modules/hanime1/views/hanime1_subscriptions_tab.dart';
@@ -15,6 +16,7 @@ import 'support/hanime_list_fixture.dart';
 void main() {
   late int oldPreload;
   setUp(() {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
     Get.testMode = true;
     oldPreload = PreloadService.instance.preloadCount.value;
     PreloadService.instance.preloadCount.value = 0;
@@ -41,6 +43,7 @@ void main() {
     final first = mode == 'ranking'
         ? ctrl.loadRanking('本日排行')
         : ctrl.loadSubscriptions();
+    await tester.pump();
     if (mode == 'ranking') {
       source.rankRequests.last.complete(fixtureRank('first', 1));
     } else {

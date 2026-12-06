@@ -157,12 +157,9 @@ void main() {
     // 种子发布页 968/969 先试，失败后才轮到 360。
     expect(adapter.requestedHosts.take(2), ['dizhi968.com', 'dizhi969.com']);
     expect(adapter.requestedHosts, contains('dizhi360.com'));
-    // 命中即停：候选不该被探完。
-    expect(
-      result.testedDirectLinks,
-      2,
-      reason: 'only the two candidates before the first success are requested',
-    );
+    // 并发探测允许其他候选在命中前启动，但总量仍有限。
+    expect(result.testedDirectLinks, inInclusiveRange(2, 8));
+    expect(result.testedDirectLinks, lessThan(candidateCount));
     expect(result.testedPublishHosts, 3);
     expect(stages.first, startsWith('publish:'));
     expect(stages.last, startsWith('direct:'));

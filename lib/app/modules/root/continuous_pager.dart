@@ -52,6 +52,7 @@ class _ContinuousFeedHostState extends State<ContinuousFeedHost> {
   String? _lastSlotId;
   String? _lastSubGroup;
   int _lastSlotCount = 0;
+  final RxString _activeSlotId = 'site91:0'.obs;
 
   final ScrollController _phCreatorScroll = ScrollController();
   final Map<String, GlobalKey> _phChipKeys = <String, GlobalKey>{};
@@ -662,10 +663,12 @@ class _ContinuousFeedHostState extends State<ContinuousFeedHost> {
     }
   }
 
-  Widget _buildSlotBody(BuildContext context, ContinuousSlot slot, String activeId) {
-    final isActive = slot.id == activeId;
+  Widget _buildSlotBody(BuildContext context, ContinuousSlot slot) {
     final cols = ResponsiveLayout.isWideScreen(context) ? 4 : 2;
     final placeholder = ShimmerVideoGrid(crossAxisCount: cols);
+    Widget whenActive(Widget child) => Obx(
+      () => _activeSlotId.value == slot.id ? child : placeholder,
+    );
     switch (slot.platform) {
       case AppPlatform.site91:
         if (slot.tabIndex == 0) {
@@ -673,30 +676,28 @@ class _ContinuousFeedHostState extends State<ContinuousFeedHost> {
               ? HomeFeed(controller: Get.find<HomeController>(tag: 'site91'), onDownload: _enqueueDownload)
               : placeholder;
         }
-        return isActive ? const FeedView(hideAuthorBar: true) : placeholder;
+        return whenActive(const FeedView(hideAuthorBar: true));
       case AppPlatform.site91md:
         final m = _mdHome;
-        return (m != null && isActive)
-            ? HomeFeed(controller: m, onDownload: _enqueueDownload)
+        return m != null
+            ? whenActive(HomeFeed(controller: m, onDownload: _enqueueDownload))
             : placeholder;
       case AppPlatform.hanime1:
         if (slot.tabIndex == 0) return const Hanime1HomeTab();
-        if (slot.tabIndex == 1) return isActive ? const Hanime1RankingTab(hideTabBar: true) : placeholder;
-        if (slot.tabIndex == 2) return isActive ? const Hanime1SubscriptionsTab(hideCreatorsBar: true) : placeholder;
+        if (slot.tabIndex == 1) return whenActive(const Hanime1RankingTab(hideTabBar: true));
+        if (slot.tabIndex == 2) return whenActive(const Hanime1SubscriptionsTab(hideCreatorsBar: true));
         if (!Hanime1AuthService.to.isLoggedIn.value) {
           return Hanime1ProfileTab(onSwitchTo91: _root.switchTo91, hideTabBar: true, hideProfileHeader: true);
         }
-        return isActive
-            ? Hanime1ProfileTab(onSwitchTo91: _root.switchTo91, hideTabBar: true, hideProfileHeader: true)
-            : placeholder;
+        return whenActive(Hanime1ProfileTab(onSwitchTo91: _root.switchTo91, hideTabBar: true, hideProfileHeader: true));
       case AppPlatform.pornHub:
         if (slot.tabIndex == 0) return const PornHubVideoListTab(path: '/recommended?o=time');
         if (slot.tabIndex == 1) {
           return PornHubVideoListTab(key: ValueKey('ph_sort_${slot.subKey}'), path: slot.subKey ?? PornHubController.hotPath, showSortBar: false);
         }
-        if (slot.tabIndex == 2) return isActive ? const PornHubSubscriptionsTab(hideCreatorBar: true) : placeholder;
+        if (slot.tabIndex == 2) return whenActive(const PornHubSubscriptionsTab(hideCreatorBar: true));
         if (!_ph.isLoggedIn) return const PornHubMineTab();
-        return isActive ? const PornHubMineTab(bodyOnly: true) : placeholder;
+        return whenActive(const PornHubMineTab(bodyOnly: true));
       case AppPlatform.taiav:
         if (slot.tabIndex == 0) return const TaiavHomeTab();
         if (slot.tabIndex == 1) return TaiavHotTab(fixedPeriod: slot.subKey);
@@ -704,25 +705,37 @@ class _ContinuousFeedHostState extends State<ContinuousFeedHost> {
     }
   }
 
+  ContinuousSlot _resolveSlotFor(List<ContinuousSlot> slots) {
+    final platform = _root.platform.value;
+    final targetId = _resolveTargetSlotId();
+    var targetIdx = slots.indexWhere((s) => s.id == targetId);
+    if (targetIdx < 0) targetIdx = slots.indexWhere((s) => s.platform == platform);
+    if (targetIdx < 0) targetIdx = 0;
+    return slots[targetIdx];
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Obx(() {
-      final platform = _root.platform.value;
-      final _ = Hanime1AuthService.to.isLoggedIn.value;
-      final slots = _buildSlots();
-      final targetId = _resolveTargetSlotId();
-      var targetIdx = slots.indexWhere((s) => s.id == targetId);
-      if (targetIdx < 0) targetIdx = slots.indexWhere((s) => s.platform == platform);
-      if (targetIdx < 0) targetIdx = 0;
-      final activeSlot = slots[targetIdx];
-
-      _syncPageControllerTo(targetIdx, activeSlot.id, slots.length);
-
-      return Column(
-        children: [
-          _buildFixedSubBar(context, activeSlot),
-          Expanded(
-            child: PageView.builder(
+    return Column(
+      children: [
+        Obx(() {
+          final _ = Hanime1AuthService.to.isLoggedIn.value;
+          final slots = _buildSlots();
+          final activeSlot = _resolveSlotFor(slots);
+          final targetIdx = slots.indexOf(activeSlot);
+          if (_activeSlotId.value != activeSlot.id) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) _activeSlotId.value = activeSlot.id;
+            });
+          }
+          _syncPageControllerTo(targetIdx, activeSlot.id, slots.length);
+          return _buildFixedSubBar(context, activeSlot);
+        }),
+        Expanded(
+          child: Obx(() {
+            final _ = Hanime1AuthService.to.isLoggedIn.value;
+            final slots = _buildSlots();
+            return PageView.builder(
               controller: _pageCtrl,
               physics: const PageScrollPhysics(),
               itemCount: slots.length,
@@ -731,13 +744,14 @@ class _ContinuousFeedHostState extends State<ContinuousFeedHost> {
                 final next = slots[idx];
                 _lastSlotId = next.id;
                 _lastSlotCount = slots.length;
+                _activeSlotId.value = next.id;
                 _applySlot(next);
               },
-              itemBuilder: (ctx, idx) => _buildSlotBody(ctx, slots[idx], activeSlot.id),
-            ),
-          ),
-        ],
-      );
-    });
+              itemBuilder: (ctx, idx) => _buildSlotBody(ctx, slots[idx]),
+            );
+          }),
+        ),
+      ],
+    );
   }
 }

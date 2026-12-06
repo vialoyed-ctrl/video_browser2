@@ -243,25 +243,38 @@ class MineView extends StatelessWidget {
             onTap: () => _showManageFoldersSheet(context),
           ),
           const _MoveDownloadFolderTile(),
+          Obx(() {
+            final fullSpeed = HlsCacheProxy.instance.isFullSpeedEnabled.value;
+            return SwitchListTile(
+              secondary: Icon(Icons.bolt_rounded, color: theme.colorScheme.primary),
+              title: const Text('全片极速加载'),
+              subtitle: const Text('播放时后台不限大小缓存整片，冷启动时自动清理', style: TextStyle(fontSize: 12)),
+              value: fullSpeed,
+              onChanged: (v) => unawaited(PreloadService.instance.setFullSpeedEnabled(v)),
+            );
+          }),
+          Obx(() {
+            final smart = SmartPreloadService.instance.enabled.value;
+            return SwitchListTile(
+              secondary: const Icon(Icons.auto_awesome_outlined),
+              title: const Text('智能预加载'),
+              subtitle: const Text('空闲时预热邻近页面与视频详情，滚动和起播自动让路', style: TextStyle(fontSize: 12)),
+              value: smart,
+              onChanged: (v) => unawaited(SmartPreloadService.instance.setEnabled(v)),
+            );
+          }),
           ListTile(
-            leading: Icon(Icons.bolt_rounded, color: theme.colorScheme.primary),
-            title: const Text('视频预加载与极速加载设置'),
+            leading: const Icon(Icons.cleaning_services_outlined),
+            title: const Text('清空视频与图片缓存'),
             subtitle: Obx(() {
-              final preloadSvc = PreloadService.instance;
-              final fullSpeed = HlsCacheProxy.instance.isFullSpeedEnabled.value;
-              final segs = preloadSvc.preloadSegmentCount.value;
-              final maxMb = preloadSvc.maxCacheSizeMB.value;
-              final usedMb =
-                  (preloadSvc.currentCacheSizeBytes.value / 1024 / 1024)
-                      .toStringAsFixed(1);
-              final fullSpeedText = fullSpeed ? '极速加载开启' : '极速加载关闭';
-              return Text(
-                '$fullSpeedText · 预载: $segs 片/视频 · 上限: $maxMb MB (已用 $usedMb MB)',
-                style: const TextStyle(fontSize: 12),
-              );
+              final usedMb = (PreloadService.instance.currentCacheSizeBytes.value / 1024 / 1024).toStringAsFixed(1);
+              return Text('当前缓存约 $usedMb MB（冷启动将自动清理）', style: const TextStyle(fontSize: 12));
             }),
             trailing: const Icon(Icons.chevron_right),
-            onTap: () => _showPreloadSettingsSheet(context),
+            onTap: () async {
+              await PreloadService.instance.clearCache();
+              AppToast.show('视频与图片缓存已彻底清空');
+            },
           ),
           ListTile(
             leading: const Icon(Icons.delete_sweep_outlined),
@@ -506,352 +519,6 @@ class MineView extends StatelessWidget {
     );
   }
 
-  void _showPreloadSettingsSheet(BuildContext context) {
-    final theme = Theme.of(context);
-    final preloadSvc = PreloadService.instance;
-    unawaited(preloadSvc.refreshCacheStats());
-
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      constraints: const BoxConstraints(maxWidth: 640),
-      backgroundColor: theme.colorScheme.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
-      builder: (ctx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.outlineVariant,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    Icon(
-                      Icons.bolt_rounded,
-                      color: theme.colorScheme.primary,
-                      size: 24,
-                    ),
-                    const SizedBox(width: 8),
-                    const Text(
-                      '视频预加载与秒开设置',
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '浏览列表时在后台静默预载首切片，打开视频瞬间 0 毫秒秒开，同时 6 并发全速拉满整片。',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 16),
-
-                // 0. 全片极速加载总开关
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: theme.colorScheme.primaryContainer.withValues(
-                      alpha: 0.35,
-                    ),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: theme.colorScheme.primary.withValues(alpha: 0.3),
-                    ),
-                  ),
-                  child: Obx(() {
-                    final isFullSpeed =
-                        HlsCacheProxy.instance.isFullSpeedEnabled.value;
-                    return SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      value: isFullSpeed,
-                      activeThumbColor: theme.colorScheme.primary,
-                      title: const Row(
-                        children: [
-                          Icon(Icons.bolt, color: Colors.amber, size: 20),
-                          SizedBox(width: 6),
-                          Text(
-                            '全片极速加载（推荐开启）',
-                            style: TextStyle(
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ],
-                      ),
-                      subtitle: const Padding(
-                        padding: EdgeInsets.only(top: 4),
-                        child: Text(
-                          '播放时在后台继续缓存整片，列表预加载与全片缓存共用磁盘空间；关闭后停止后台全片任务',
-                          style: TextStyle(fontSize: 11.5),
-                        ),
-                      ),
-                      onChanged: (val) {
-                        unawaited(preloadSvc.setFullSpeedEnabled(val));
-                      },
-                    );
-                  }),
-                ),
-                const SizedBox(height: 12),
-                Container(
-                  decoration: BoxDecoration(
-                    color: theme.colorScheme.surfaceContainerHighest
-                        .withValues(alpha: 0.45),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Obx(() {
-                    final smartSvc = SmartPreloadService.instance;
-                    return SwitchListTile(
-                      value: smartSvc.enabled.value,
-                      title: const Text(
-                        '智能预加载（页面 / 视频界面 / 视频首段）',
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      subtitle: const Padding(
-                        padding: EdgeInsets.only(top: 2),
-                        child: Text(
-                          '空闲时自动预热邻近页面、首屏视频详情与下一集界面；滚动和起播时自动让路不抢带宽',
-                          style: TextStyle(fontSize: 11.5),
-                        ),
-                      ),
-                      onChanged: (val) {
-                        unawaited(smartSvc.setEnabled(val));
-                      },
-                    );
-                  }),
-                ),
-                const SizedBox(height: 20),
-
-                // 1. 预加载数量
-                const Text(
-                  '列表预加载数量',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '进入页面或刷新时，自动在后台按从上到下优先级预下载视频',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: theme.colorScheme.outline,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Obx(() {
-                  final current = preloadSvc.preloadCount.value;
-                  const options = [
-                    MapEntry(0, '关闭 (0)'),
-                    MapEntry(5, '5 个'),
-                    MapEntry(8, '8 个（推荐）'),
-                    MapEntry(10, '10 个'),
-                    MapEntry(20, '20 个'),
-                    MapEntry(-1, '全页全部'),
-                  ];
-                  return Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: options.map((opt) {
-                      final isSelected = current == opt.key;
-                      return ChoiceChip(
-                        label: Text(opt.value),
-                        selected: isSelected,
-                        selectedColor: theme.colorScheme.primaryContainer,
-                        labelStyle: TextStyle(
-                          color: isSelected
-                              ? theme.colorScheme.primary
-                              : theme.colorScheme.onSurface,
-                          fontWeight: isSelected
-                              ? FontWeight.bold
-                              : FontWeight.normal,
-                          fontSize: 12,
-                        ),
-                        onSelected: (_) => preloadSvc.setPreloadCount(opt.key),
-                      );
-                    }).toList(),
-                  );
-                }),
-
-                const SizedBox(height: 18),
-
-                // 2. 单视频预载切片数量
-                const Text(
-                  '单视频预加载切片数',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'Hanime1 每块预载 2 MB；91 按播放时长预载。块数越多，打开后可离线播放越久',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: theme.colorScheme.outline,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Obx(() {
-                  final currentSegs = preloadSvc.preloadSegmentCount.value;
-                  const segOptions = [
-                    MapEntry(1, '1 块 (最快)'),
-                    MapEntry(2, '2 块 (推荐)'),
-                    MapEntry(3, '3 块'),
-                    MapEntry(5, '5 块'),
-                    MapEntry(10, '10 块'),
-                  ];
-                  return Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: segOptions.map((opt) {
-                      final isSelected = currentSegs == opt.key;
-                      return ChoiceChip(
-                        label: Text(opt.value),
-                        selected: isSelected,
-                        selectedColor: theme.colorScheme.primaryContainer,
-                        labelStyle: TextStyle(
-                          color: isSelected
-                              ? theme.colorScheme.primary
-                              : theme.colorScheme.onSurface,
-                          fontWeight: isSelected
-                              ? FontWeight.bold
-                              : FontWeight.normal,
-                          fontSize: 12,
-                        ),
-                        onSelected: (_) =>
-                            preloadSvc.setPreloadSegmentCount(opt.key),
-                      );
-                    }).toList(),
-                  );
-                }),
-
-                const SizedBox(height: 18),
-
-                // 3. 缓存容量上限
-                const Text(
-                  '预加载缓存容量上限',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '超出上限时将自动按 LRU 算法优先淘汰最久未观看的切片',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: theme.colorScheme.outline,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Obx(() {
-                  final current = preloadSvc.maxCacheSizeMB.value;
-                  const mbOptions = [
-                    MapEntry(100, '100 MB'),
-                    MapEntry(200, '200 MB'),
-                    MapEntry(500, '500 MB (推荐)'),
-                    MapEntry(1024, '1 GB'),
-                    MapEntry(2048, '2 GB'),
-                  ];
-                  return Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: mbOptions.map((opt) {
-                      final isSelected = current == opt.key;
-                      return ChoiceChip(
-                        label: Text(opt.value),
-                        selected: isSelected,
-                        selectedColor: theme.colorScheme.primaryContainer,
-                        labelStyle: TextStyle(
-                          color: isSelected
-                              ? theme.colorScheme.primary
-                              : theme.colorScheme.onSurface,
-                          fontWeight: isSelected
-                              ? FontWeight.bold
-                              : FontWeight.normal,
-                          fontSize: 12,
-                        ),
-                        onSelected: (_) =>
-                            preloadSvc.setMaxCacheSizeMB(opt.key),
-                      );
-                    }).toList(),
-                  );
-                }),
-
-                const SizedBox(height: 20),
-                const Divider(height: 1),
-                const SizedBox(height: 16),
-
-                // 3. 当前占用与一键清理
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Obx(() {
-                      final used =
-                          (preloadSvc.currentCacheSizeBytes.value / 1024 / 1024)
-                              .toStringAsFixed(1);
-                      final max = preloadSvc.maxCacheSizeMB.value;
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            '当前预加载占用',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '$used MB / $max MB',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: theme.colorScheme.primary,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ],
-                      );
-                    }),
-                    FilledButton.tonalIcon(
-                      style: FilledButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                      ),
-                      icon: const Icon(Icons.delete_outline, size: 16),
-                      label: const Text(
-                        '立即清空缓存',
-                        style: TextStyle(fontSize: 12),
-                      ),
-                      onPressed: () async {
-                        await preloadSvc.clearCache();
-                        AppToast.show('预加载缓存已彻底清空');
-                      },
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
 }
 
 class _AppUpdateCard extends StatelessWidget {
@@ -1216,9 +883,12 @@ class _MoveDownloadFolderTileState extends State<_MoveDownloadFolderTile> {
       onTap: () async {
         await DownloadDirMigrator.selectAndMigrate(
           context,
-          onDone: () => setState(() {
-            _pathFuture = StoragePaths.getCustomPath();
-          }),
+          onDone: () {
+            if (!mounted) return;
+            setState(() {
+              _pathFuture = StoragePaths.getCustomPath();
+            });
+          },
         );
       },
     );

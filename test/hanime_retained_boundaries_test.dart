@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_browser/app/data/models/hanime1_models.dart';
 import 'package:video_browser/app/data/sources/video_source.dart';
 import 'package:video_browser/app/modules/hanime1/hanime1_controller.dart';
@@ -15,6 +16,7 @@ import 'support/hanime_list_fixture.dart';
 void main() {
   late int preload;
   setUp(() {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
     Get.testMode = true;
     preload = PreloadService.instance.preloadCount.value;
     PreloadService.instance.preloadCount.value = 0;
@@ -64,6 +66,7 @@ void main() {
         }
 
         final first = load(1);
+        await tester.pump();
         complete(1, ['first']);
         await first;
         await tester.pumpWidget(

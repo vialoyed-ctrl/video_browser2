@@ -52,7 +52,7 @@ class PornHubPlaylistController extends ChangeNotifier {
   }
 
   Future<void> load({bool reset = false, int? targetPage}) async {
-    if (_disposed || _loading || (!reset && !_hasMore)) return;
+    if (_disposed || (!reset && (_loading || !_hasMore))) return;
     final request = ++_request;
     _change(() {
       _loading = true;

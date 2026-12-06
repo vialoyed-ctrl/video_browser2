@@ -12,6 +12,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'package:flutter/widgets.dart' show Curves, ScrollController;
 import 'package:flutter/material.dart' show BoxFit, WidgetsBinding;
@@ -19,6 +20,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_volume_controller/flutter_volume_controller.dart';
 import 'package:get/get.dart';
 import 'package:screen_brightness/screen_brightness.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
@@ -26,6 +28,8 @@ import '../../core/app_logger.dart';
 import '../../data/models/video_item.dart';
 import '../../data/sources/pornhub_source.dart';
 import '../../data/sources/site91_source.dart';
+import '../../data/sources/site91md_source.dart';
+import '../../data/sources/taiav_source.dart';
 import '../../data/sources/video_source.dart';
 import '../../data/sources/hanime1_source.dart';
 import '../../data/sources/watch_history.dart';
@@ -43,10 +47,7 @@ class PlayerController extends GetxController {
   // Match preview seeks to the encoded video cadence (at most display refresh rate).
   // Latest-wins coalescing prevents slow platform calls from building a seek backlog.
   Duration get _scrubSeekInterval {
-    final fps = scrubFrameRate;
-    if (fps == null) return const Duration(microseconds: 33333);
-    final frameIntervalUs = (1000000 / fps).round().clamp(16667, 100000);
-    return Duration(microseconds: frameIntervalUs);
+    return const Duration(microseconds: 8333);
   }
 
   PlayerController({this.initialVideo});
@@ -76,6 +77,7 @@ class PlayerController extends GetxController {
   final RxBool buffering = false.obs;
   final RxBool playing = false.obs;
   final RxBool isInitialized = false.obs;
+  final RxBool hasFirstFrame = false.obs;
   final RxBool resolving = false.obs;
   final RxString resolveStatus = ''.obs;
   final Rx<Duration> position = Duration.zero.obs;
@@ -86,7 +88,10 @@ class PlayerController extends GetxController {
   /// This is byte/segment progress from Media3, independent of the playhead.
   final RxnDouble cacheDownloadFraction = RxnDouble();
   String? _cacheProgressVideoId;
-  final RxDouble speed = 1.0.obs;
+  static const String _kPlaybackSpeedKey = 'player_playback_speed_v1';
+  static double? _cachedPlaybackSpeed;
+  bool _speedModifiedInSession = false;
+  late final RxDouble speed = (_cachedPlaybackSpeed ?? 1.0).obs;
   final RxnString error = RxnString();
 
   // 控制层显隐状态与定时器
@@ -123,6 +128,7 @@ class PlayerController extends GetxController {
   final RxList<VideoItem> lockedRelatedPlaylist = <VideoItem>[].obs;
   final RxBool playlistSortOldestFirst = false.obs;
   final ScrollController playlistDrawerScrollController = ScrollController();
+  bool _playlistScrollDisposed = false;
   String _authorPlaylistKey = '';
   int _authorPlaylistRequest = 0;
 
@@ -153,6 +159,31 @@ class PlayerController extends GetxController {
     lockedRelatedPlaylist.assignAll(items);
   }
 
+  @visibleForTesting
+  void applyRelatedForTest(VideoItem owner, List<VideoItem> incoming) =>
+      _applyRelatedVideos(owner, incoming);
+
+  void _applyRelatedVideos(VideoItem owner, List<VideoItem> incoming) {
+    if (_usesLockedRelatedPlaylist(owner)) {
+      final wasEmpty = lockedRelatedPlaylist.isEmpty;
+      _captureLockedRelatedPlaylist(owner, incoming);
+      if (lockedRelatedPlaylist.isNotEmpty) {
+        relatedVideos.assignAll(
+          lockedRelatedPlaylist
+              .where((v) => v.id != owner.id)
+              .toList(growable: false),
+        );
+        if (wasEmpty &&
+            _firstPlaybackPositionLogged &&
+            nextPreloadVideoId.value.isEmpty) {
+          _scheduleNextVideoHeadPreload();
+        }
+        return;
+      }
+    }
+    relatedVideos.assignAll(incoming);
+  }
+
   void _clearAuthorPlaylistState() {
     _authorPlaylistRequest++;
     _authorPlaylistKey = '';
@@ -166,6 +197,17 @@ class PlayerController extends GetxController {
     if (playlistSortOldestFirst.value == oldest) return;
     playlistSortOldestFirst.value = oldest;
     scrollPlaylistDrawerToCurrent(animate: true);
+    final newNext = nextPlaylistVideo;
+    if (newNext?.id != nextPreloadVideoId.value) {
+      _cancelNextHead();
+      _nextPreloadTimer?.cancel();
+      _nextPreloadSub?.cancel();
+      nextPreloadVideoId.value = '';
+      nextPreloadProgress.value = 0.0;
+      if (_firstPlaybackPositionLogged && newNext != null) {
+        _scheduleNextVideoHeadPreload();
+      }
+    }
   }
 
   void scrollPlaylistDrawerToCurrent({bool animate = false}) {
@@ -174,25 +216,8 @@ class PlayerController extends GetxController {
       final activeId = video.value?.id;
       if (activeId == null) return;
       final items = drawerPlaylistItems;
-      var rowIndex = items.indexWhere((e) => e.id == activeId);
+      final rowIndex = items.indexWhere((e) => e.id == activeId);
       if (rowIndex < 0) return;
-      // 若正在按分页块展示且未倒序，需计入前面的分页分割条偏移
-      if (!playlistSortOldestFirst.value && authorPlaylistChunks.isNotEmpty) {
-        var idx = 0;
-        var found = -1;
-        for (final c in authorPlaylistChunks) {
-          for (final v in c.videos) {
-            if (v.id == activeId) {
-              found = idx;
-              break;
-            }
-            idx++;
-          }
-          if (found >= 0) break;
-          idx++;
-        }
-        if (found >= 0) rowIndex = found;
-      }
       const itemExtent = 82.0;
       final pos = playlistDrawerScrollController.position;
       final target = (rowIndex * itemExtent - (pos.viewportDimension - itemExtent) / 2)
@@ -237,9 +262,33 @@ class PlayerController extends GetxController {
       if (item.id.startsWith('artist:')) continue;
       if (seen.add(item.id)) dedup.add(item);
     }
-    return playlistSortOldestFirst.value
-        ? dedup.reversed.toList(growable: false)
-        : dedup;
+    final oldestFirst = playlistSortOldestFirst.value;
+    final indexed = <({VideoItem item, int idx, int? ms})>[
+      for (var i = 0; i < dedup.length; i++)
+        (item: dedup[i], idx: i, ms: _parsePublishedAtMs(dedup[i].publishedAt)),
+    ];
+    indexed.sort((a, b) {
+      final am = a.ms;
+      final bm = b.ms;
+      if (am != null && bm != null) {
+        if (am != bm) {
+          return oldestFirst ? am.compareTo(bm) : bm.compareTo(am);
+        }
+        return oldestFirst ? b.idx.compareTo(a.idx) : a.idx.compareTo(b.idx);
+      }
+      if (am != null) return -1;
+      if (bm != null) return 1;
+      return oldestFirst ? b.idx.compareTo(a.idx) : a.idx.compareTo(b.idx);
+    });
+    return indexed.map((e) => e.item).toList(growable: false);
+  }
+
+  static int? _parsePublishedAtMs(String? raw) {
+    if (raw == null) return null;
+    final s = raw.trim();
+    if (s.isEmpty) return null;
+    final normalized = s.replaceAll('/', '-').replaceAll('.', '-');
+    return DateTime.tryParse(normalized)?.millisecondsSinceEpoch;
   }
 
   void openPlaylistDrawer() {
@@ -340,13 +389,18 @@ class PlayerController extends GetxController {
       if (isClosed || req != _authorPlaylistRequest) return;
       if (res != null && res.items.isNotEmpty) {
         if (append) {
-          final existing = authorPlaylistVideos.map((e) => e.id).toSet();
-          final added = res.items.where((e) => existing.add(e.id)).toList(growable: false);
-          authorPlaylistVideos.addAll(added);
           final chunks = authorPlaylistChunks.where((c) => c.page != res!.page).toList();
-          chunks.add((page: res.page, videos: added.isNotEmpty ? added : res.items));
+          chunks.add((page: res.page, videos: res.items));
           chunks.sort((a, b) => a.page.compareTo(b.page));
           authorPlaylistChunks.assignAll(chunks);
+          final seen = <String>{};
+          final rebuilt = <VideoItem>[];
+          for (final c in chunks) {
+            for (final v in c.videos) {
+              if (seen.add(v.id)) rebuilt.add(v);
+            }
+          }
+          authorPlaylistVideos.assignAll(rebuilt);
         } else {
           authorPlaylistVideos.assignAll(res.items);
           authorPlaylistChunks.assignAll([(page: res.page, videos: res.items)]);
@@ -417,6 +471,7 @@ class PlayerController extends GetxController {
     _nextPreloadTimer?.cancel();
     _nextPreloadSub?.cancel();
     final gen = ++_nextPreloadGen;
+    nextPreloadVideoId.value = '';
     nextPreloadProgress.value = 0.0;
     // 严格优先级：1.本视频首帧稳定播放 -> 2.下一集首段预加载 -> 3.播放列表加载
     _nextPreloadTimer = Timer(const Duration(milliseconds: 800), () {
@@ -510,9 +565,12 @@ class PlayerController extends GetxController {
           'Referer': src.id == 'pornhub'
               ? 'https://cn.pornhub.com/'
               : (next.detailUrl ??
-                  (src.id == 'hanime1'
-                      ? 'https://hanime1.me/'
-                      : 'https://91porny.com/')),
+                  switch (src.id) {
+                    'hanime1' => 'https://hanime1.me/',
+                    'taiav' => 'https://taiav.com/',
+                    'site91md' => 'https://91md.me/',
+                    _ => 'https://91porny.com/',
+                  }),
           if (src.id == 'pornhub') 'Cookie': 'age_verified=1; platform=pc',
         };
         final manifestToken = CancelToken();
@@ -528,6 +586,7 @@ class PlayerController extends GetxController {
         if (isClosed || gen != _nextPreloadGen) return;
         final task = 'next-head:${next.id}';
         _nextHeadTask = task;
+        unawaited(_nextPreloadSub?.cancel());
         _nextPreloadSub = Media3CacheService.progress.listen((update) {
           if (isClosed || gen != _nextPreloadGen || update.taskId != task) return;
           if (update.finished) {
@@ -646,9 +705,12 @@ class PlayerController extends GetxController {
   final RxInt seekDeltaSeconds = 0.obs;
   Duration _seekStartPosition = Duration.zero;
   Duration? _pendingVisualSeekTarget;
+  Duration? _pendingVisualSeekOrigin;
   DateTime? _pendingVisualSeekAt;
   DateTime? _playRequestAt;
   DateTime? _playerOpenAt;
+  DateTime? _lastPositionBroadcastAt;
+  int _lastHistorySavedSec = -1;
   bool _firstPlaybackPositionLogged = false;
 
   // ------------------------------------------------------------ 进度条逐帧拖动 (Scrub)
@@ -671,6 +733,7 @@ class PlayerController extends GetxController {
 
   /// 拖动开始前是否正在播放，松手后据此恢复。
   bool _scrubWasPlaying = false;
+  bool _scrubDidDrag = false;
 
   /// 是否因拖动而暂停。
   ///
@@ -713,7 +776,7 @@ class PlayerController extends GetxController {
   Timer? _seekFeedbackTimer;
   DateTime _lastDoubleTapTime = DateTime.fromMillisecondsSinceEpoch(0);
   Duration _pendingSeekPosition = Duration.zero;
-  DateTime? _lastHanimePositionUpdate;
+  // 当前视频内同一秒只记录一次，防止重复写入。
   bool _hasAutoRetried = false;
   static const int _maxPornHubFallbackAttempts = 5;
   final Set<String> _attemptedPornHubStreams = <String>{};
@@ -773,7 +836,8 @@ class PlayerController extends GetxController {
     }
     PreloadService.instance.setPlaybackActive(true);
 
-    // 初始化系统亮度与系统全局媒体音量
+    // 恢复上次手动设置的播放倍速，以及初始化系统亮度与系统全局媒体音量
+    unawaited(_restoreSavedSpeed());
     _initBrightness();
     _initVolume();
 
@@ -868,13 +932,20 @@ class PlayerController extends GetxController {
     var end = Duration.zero;
 
     if (current != null && current.buffered.isNotEmpty) {
-      final ranges = current.buffered.toList()
-        ..sort((a, b) => a.start.compareTo(b.start));
-      const gapTolerance = Duration(milliseconds: 250);
-      for (final range in ranges) {
-        if (range.end <= end) continue;
-        if (range.start > end + gapTolerance) break;
-        end = range.end;
+      if (current.buffered.length == 1) {
+        final range = current.buffered.first;
+        if (range.start <= const Duration(milliseconds: 250)) {
+          end = range.end;
+        }
+      } else {
+        final ranges = current.buffered.toList()
+          ..sort((a, b) => a.start.compareTo(b.start));
+        const gapTolerance = Duration(milliseconds: 250);
+        for (final range in ranges) {
+          if (range.end <= end) continue;
+          if (range.start > end + gapTolerance) break;
+          end = range.end;
+        }
       }
     }
 
@@ -886,7 +957,9 @@ class PlayerController extends GetxController {
       if (cachedPrefix > end) end = cachedPrefix;
     }
     if (end > total && total > Duration.zero) end = total;
-    buffered.value = end;
+    if (buffered.value != end) {
+      buffered.value = end;
+    }
   }
 
   void _onPlayerValueChanged() {
@@ -922,17 +995,37 @@ class PlayerController extends GetxController {
       isInitialized.value = val.isInitialized;
     }
 
-    final isHanimeVideo = (video.value?.detailUrl ?? '').contains('hanime1.me');
     final now = DateTime.now();
+    if (!hasFirstFrame.value &&
+        val.isInitialized &&
+        val.size.width > 0 &&
+        val.position > Duration.zero) {
+      hasFirstFrame.value = true;
+    }
+
     final seekTarget = _pendingVisualSeekTarget;
+    final seekOrigin = _pendingVisualSeekOrigin;
     final seekStartedAt = _pendingVisualSeekAt;
     final isAwaitingSeek =
         seekTarget != null &&
         seekStartedAt != null &&
-        now.difference(seekStartedAt) < const Duration(seconds: 5);
+        now.difference(seekStartedAt) < const Duration(milliseconds: 2500);
+    final deltaFromTargetMs = seekTarget != null
+        ? (val.position.inMilliseconds - seekTarget.inMilliseconds).abs()
+        : 0;
+    final movedFromOrigin =
+        seekOrigin == null ||
+        (seekTarget != null &&
+            (seekOrigin.inMilliseconds - seekTarget.inMilliseconds).abs() <=
+                150) ||
+        val.position != seekOrigin;
     final reachedSeekTarget =
         isAwaitingSeek &&
-        (val.position.inMilliseconds - seekTarget.inMilliseconds).abs() <= 1000;
+        movedFromOrigin &&
+        (deltaFromTargetMs <= 1000 ||
+            (seekOrigin != null &&
+                val.position != seekOrigin &&
+                deltaFromTargetMs <= 5000));
     if (reachedSeekTarget) {
       AppLogger.i(
         'Player',
@@ -940,11 +1033,13 @@ class PlayerController extends GetxController {
             '${now.difference(seekStartedAt).inMilliseconds}ms',
       );
       _pendingVisualSeekTarget = null;
+      _pendingVisualSeekOrigin = null;
       _pendingVisualSeekAt = null;
     } else if (seekTarget != null && seekStartedAt != null && !isAwaitingSeek) {
       _pendingVisualSeekTarget = null;
+      _pendingVisualSeekOrigin = null;
       _pendingVisualSeekAt = null;
-      AppLogger.w('Player', '${_playerSourceLabel()} seek 超过 5 秒仍未到达目标');
+      AppLogger.w('Player', '${_playerSourceLabel()} seek 超过 2.5 秒仍未到达目标');
     }
 
     if (!_firstPlaybackPositionLogged &&
@@ -972,33 +1067,40 @@ class PlayerController extends GetxController {
       }
     }
 
-    final shouldPublishHanimePosition =
-        !isHanimeVideo ||
+    final positionInterval = showControls.value
+        ? const Duration(milliseconds: 250)
+        : const Duration(milliseconds: 1000);
+    final shouldPublishPosition =
         !val.isPlaying ||
         val.position == Duration.zero ||
-        val.position.inSeconds != position.value.inSeconds ||
-        _lastHanimePositionUpdate == null ||
-        now.difference(_lastHanimePositionUpdate!) >=
-            const Duration(milliseconds: 250);
+        _lastPositionBroadcastAt == null ||
+        now.difference(_lastPositionBroadcastAt!) >= positionInterval;
     // 拖动进度条或屏幕横滑期间，位置由手指决定：播放器的位置在这里会把滑块与读数拽回去，
     // 表现为「拖着拖着跳一下」。横滑同样实时跟随，所以两者都要挡。
     if (!isScrubbing.value && !isSeeking.value) {
       if (reachedSeekTarget) {
         position.value = val.position;
-      } else if (!isAwaitingSeek && shouldPublishHanimePosition) {
+        _lastPositionBroadcastAt = now;
+      } else if (!isAwaitingSeek && shouldPublishPosition) {
         position.value = val.position;
-        if (isHanimeVideo) _lastHanimePositionUpdate = now;
+        _lastPositionBroadcastAt = now;
       }
     }
-    duration.value = val.duration;
+    if (duration.value != val.duration) {
+      duration.value = val.duration;
+    }
     _refreshBufferedIndicator(val);
-    buffering.value = val.isBuffering;
+    if (buffering.value != val.isBuffering) {
+      buffering.value = val.isBuffering;
+    }
     if (currentCaption.value != val.caption.text) {
       currentCaption.value = val.caption.text;
     }
 
     if (playing.value != val.isPlaying) {
       playing.value = val.isPlaying;
+      HlsCacheProxy.instance.setPlaybackPaused(!val.isPlaying);
+      HanimeMp4RangeProxy.instance.setPlaybackPaused(!val.isPlaying);
       if (val.isPlaying) {
         _startHideControlsTimer();
         WakelockPlus.enable().ignore();
@@ -1011,9 +1113,15 @@ class PlayerController extends GetxController {
         val.duration > Duration.zero &&
         val.position >= val.duration &&
         !val.isPlaying) {
+      position.value = val.position;
+      _lastPositionBroadcastAt = now;
       _handledPlaybackEnd = true;
-      if (autoPlayNext.value && canSkipToNextEpisode) {
-        unawaited(switchVideo(playlistEpisodes[currentEpisodeIndex + 1]));
+      final nextTarget = nextPlaylistVideo ??
+          (canSkipToNextEpisode ? playlistEpisodes[currentEpisodeIndex + 1] : null);
+      if (autoPlayNext.value &&
+          nextTarget != null &&
+          !nextTarget.id.startsWith('artist:')) {
+        unawaited(switchVideo(nextTarget));
       } else {
         showControls.value = true;
       }
@@ -1021,7 +1129,11 @@ class PlayerController extends GetxController {
 
     // 记录历史（每 5 秒同步一次进度）
     final posSec = val.position.inSeconds;
-    if (posSec > 0 && posSec % 5 == 0 && video.value != null) {
+    if (posSec > 0 &&
+        posSec % 5 == 0 &&
+        posSec != _lastHistorySavedSec &&
+        video.value != null) {
+      _lastHistorySavedSec = posSec;
       try {
         Get.find<UserService>().recordHistory(
           video.value!,
@@ -1294,9 +1406,8 @@ class PlayerController extends GetxController {
     _volumeTimer?.cancel();
     _volumeTimer = null;
     if (showVolumeHud.value) showVolumeHud.value = false;
-    if (!controlsLocked.value) {
-      showControls.value = false;
-      _hideTimer?.cancel();
+    if (showControls.value) {
+      _startHideControlsTimer();
     }
     showBrightnessHud.value = true;
     _brightnessTimer?.cancel();
@@ -1353,9 +1464,8 @@ class PlayerController extends GetxController {
     _brightnessTimer?.cancel();
     _brightnessTimer = null;
     if (showBrightnessHud.value) showBrightnessHud.value = false;
-    if (!controlsLocked.value) {
-      showControls.value = false;
-      _hideTimer?.cancel();
+    if (showControls.value) {
+      _startHideControlsTimer();
     }
     showVolumeHud.value = true;
     _volumeTimer?.cancel();
@@ -1396,7 +1506,6 @@ class PlayerController extends GetxController {
     _startNativeScrubbing();
     _dismissGestureHuds();
     _hideTimer?.cancel();
-    showControls.value = false;
     AppLogger.i('Player', '👉 开始横向滑动 Seek (起点: $_seekStartPosition)');
   }
 
@@ -1451,8 +1560,9 @@ class PlayerController extends GetxController {
     _liveSeekActive = false;
     _seekPausedPlayback = false;
     _seekWasPlaying = false;
-    showControls.value = false;
-    _hideTimer?.cancel();
+    if (showControls.value) {
+      _startHideControlsTimer();
+    }
 
     AppLogger.i(
       'Player',
@@ -1471,6 +1581,7 @@ class PlayerController extends GetxController {
       return;
     }
     _pendingVisualSeekTarget = target;
+    _pendingVisualSeekOrigin = controller.value.position;
     _pendingVisualSeekAt = DateTime.now();
     _pendingSeekPosition = target;
     _lastDoubleTapTime = DateTime.now();
@@ -1530,24 +1641,40 @@ class PlayerController extends GetxController {
     return at;
   }
 
+  void _notifyProxySeek(Duration target) {
+    _cancelNextHead();
+    final cur = video.value;
+    final total = duration.value;
+    if (cur == null || total <= Duration.zero) return;
+    HlsCacheProxy.instance.prioritizeSeek(cur.id, target, total);
+    HanimeMp4RangeProxy.instance.prioritizeSeek(cur.id, target, total);
+  }
+
   /// 拖动开始（手指刚按下进度条）。
   void beginScrub(Duration at) {
     if (duration.value <= Duration.zero) return;
+    final clamped = _clampToDuration(snapToFrame(at), duration.value);
     isScrubbing.value = true;
     _liveSeekActive = true;
+    _scrubDidDrag = false;
     _scrubPausedPlayback = false;
     _scrubWasPlaying = playing.value;
     _scrubPauseTask = null;
     _scrubLatestTarget = null;
     _lastScrubSeekDispatchedAt = null;
-    _startNativeScrubbing();
-    _applyScrubPosition(at);
+    _activeScrubController = _videoPlayerController;
+    scrubPosition.value = clamped;
+    position.value = clamped;
     pingControls();
   }
 
   /// 拖动中（手指移动）。
   void updateScrub(Duration at) {
     if (!isScrubbing.value) return;
+    if (!_scrubDidDrag) {
+      _scrubDidDrag = true;
+      _startNativeScrubbing();
+    }
     // 真正拖动时才暂停：单击跳转不应触发暂停/恢复，否则图标会闪。
     if (!_scrubPausedPlayback && _scrubWasPlaying) {
       _scrubPausedPlayback = true;
@@ -1560,20 +1687,35 @@ class PlayerController extends GetxController {
   Future<void> endScrub() {
     if (!isScrubbing.value) return Future<void>.value();
     final target = scrubPosition.value;
+    final didDrag = _scrubDidDrag;
     final shouldResume = _scrubPausedPlayback && _scrubWasPlaying;
 
     // 先退出跟随态，seek 泵的循环才会结束。
     isScrubbing.value = false;
     _liveSeekActive = false;
+    _scrubDidDrag = false;
     _scrubLatestTarget = null;
 
     final controller = _activeScrubController;
     _activeScrubController = null;
+    if (!didDrag) {
+      _scrubPauseTask = null;
+      _scrubPausedPlayback = false;
+      _scrubWasPlaying = false;
+      if (controller != null && identical(_videoPlayerController, controller)) {
+        _requestSeek(target);
+      }
+      pingControls();
+      return Future<void>.value();
+    }
+
     if (controller != null && identical(_videoPlayerController, controller)) {
       _pendingVisualSeekTarget = target;
+      _pendingVisualSeekOrigin = controller.value.position;
       _pendingVisualSeekAt = DateTime.now();
       position.value = target;
-      // Enqueue both channel calls before cleanup awaits anything. The player channel
+      _notifyProxySeek(target);
+      // Enqueue seek before cleanup awaits anything. The player channel
       // preserves seek -> play order, so playback resumes as soon as the target is ready.
       final finalSeek = _dispatchReleaseSeek(controller, target);
       _queueScrubCleanup(controller, finalSeek, shouldResume, _scrubPauseTask);
@@ -1646,6 +1788,7 @@ class PlayerController extends GetxController {
     VideoPlayerController controller,
     Duration target,
   ) {
+    _notifyProxySeek(target);
     try {
       return controller
           .seekTo(target)
@@ -1695,26 +1838,6 @@ class PlayerController extends GetxController {
     )) {
       return;
     }
-    try {
-      if (!await _awaitOwnedScrub(controller, releaseSignal, finalSeek)) return;
-    } catch (error) {
-      AppLogger.w('Player', '拖动结束 seek 失败: $error');
-    }
-    if (shouldResume && _ownsScrubPlayer(controller, releaseSignal)) {
-      AppLogger.i(
-        'Player',
-        '松手后恢复播放命令延迟 ${DateTime.now().difference(releaseAt).inMilliseconds}ms',
-      );
-      // Send play only after pause and the release seek have been acknowledged.
-      // This avoids the independent platform channels racing and leaving ExoPlayer paused.
-      if (!await _awaitOwnedScrub(
-        controller,
-        releaseSignal,
-        _dispatchReleasePlayback(controller),
-      )) {
-        return;
-      }
-    }
     if (inFlightSeek != null) {
       try {
         if (!await _awaitOwnedScrub(controller, releaseSignal, inFlightSeek)) {
@@ -1725,8 +1848,26 @@ class PlayerController extends GetxController {
       }
       if (identical(_scrubSeekTask, inFlightSeek)) _scrubSeekTask = null;
     }
+    try {
+      if (!await _awaitOwnedScrub(controller, releaseSignal, finalSeek)) return;
+    } catch (error) {
+      AppLogger.w('Player', '拖动结束 seek 失败: $error');
+    }
     if (!_liveSeekActive && _ownsScrubPlayer(controller, releaseSignal)) {
       await _stopNativeScrubbing();
+    }
+    if (shouldResume && !_liveSeekActive && _ownsScrubPlayer(controller, releaseSignal)) {
+      AppLogger.i(
+        'Player',
+        '松手后恢复播放命令延迟 ${DateTime.now().difference(releaseAt).inMilliseconds}ms',
+      );
+      if (!await _awaitOwnedScrub(
+        controller,
+        releaseSignal,
+        _dispatchReleasePlayback(controller),
+      )) {
+        return;
+      }
     }
     if (!_liveSeekActive && _ownsScrubPlayer(controller, releaseSignal)) {
       _lastScrubSeekDispatchedAt = null;
@@ -1846,6 +1987,7 @@ class PlayerController extends GetxController {
       if (target == null) break;
       _scrubLatestTarget = null;
       _lastScrubSeekDispatchedAt = DateTime.now();
+      _notifyProxySeek(target);
       try {
         if (!await _awaitOwnedScrub(
           controller,
@@ -1998,12 +2140,18 @@ class PlayerController extends GetxController {
     _lastScrubSeekDispatchedAt = null;
 
     isInitialized.value = false;
+    hasFirstFrame.value = false;
     playing.value = false;
     buffering.value = false;
+    _lastPositionBroadcastAt = null;
+    _lastHistorySavedSec = -1;
+    WakelockPlus.disable().ignore();
     _nextPreloadTimer?.cancel();
     _nextPreloadSub?.cancel();
     _cancelNextHead();
     ++_nextPreloadGen;
+    HlsCacheProxy.instance.setPlaybackPaused(false);
+    HanimeMp4RangeProxy.instance.setPlaybackPaused(false);
     HlsCacheProxy.instance.stopCurrentAcceleration();
     if (old != null) {
       try {
@@ -2085,27 +2233,22 @@ class PlayerController extends GetxController {
         final preloadedUrl = PlayerService.instance.currentOpeningUrl;
         final preloaded = PlayerService.instance.takePreloadedController(item);
         if (preloaded != null) {
-          final source = Get.isRegistered<VideoSource>()
-              ? Get.find<VideoSource>()
-              : null;
-          if (source is Site91Source) {
-            var ready =
-                preloaded.value.isInitialized && !preloaded.value.hasError;
-            if (!ready && !preloaded.value.hasError) {
-              ready = await _waitForPlayerInitialization(preloaded);
-            }
-            if (generation != _videoSwitchGeneration) {
+          var ready =
+              preloaded.value.isInitialized && !preloaded.value.hasError;
+          if (!ready && !preloaded.value.hasError) {
+            ready = await _waitForPlayerInitialization(preloaded);
+          }
+          if (generation != _videoSwitchGeneration) {
+            await preloaded.dispose();
+            return;
+          }
+          if (!ready) {
+            AppLogger.w('Player', '预打开播放器未能就绪，丢弃旧流并强制刷新播放地址');
+            try {
               await preloaded.dispose();
-              return;
-            }
-            if (!ready) {
-              AppLogger.w('Player', '91 预打开播放器未能就绪，丢弃旧流并强制刷新播放地址');
-              try {
-                await preloaded.dispose();
-              } catch (_) {}
-              await _prepareAndOpen(item, forceRefresh: true);
-              return;
-            }
+            } catch (_) {}
+            await _prepareAndOpen(item, forceRefresh: true);
+            return;
           }
           AppLogger.i(
             'Player',
@@ -2115,6 +2258,8 @@ class PlayerController extends GetxController {
           _scrubReleaseSignal = _ScrubReleaseSignal();
           _videoPlayerController = preloaded;
           isInitialized.value = preloaded.value.isInitialized;
+          duration.value = preloaded.value.duration;
+          _refreshBufferedIndicator(preloaded.value);
           preloaded.addListener(_onPlayerValueChanged);
           // 等待首帧推进后再启动下一集预加载与播放列表加载
           resolving.value = false;
@@ -2125,9 +2270,13 @@ class PlayerController extends GetxController {
           video.value = activeVideo;
           update();
 
-          if (!preloaded.value.isPlaying) {
-            preloaded.play();
+          if (speed.value != 1.0) {
+            await preloaded.setPlaybackSpeed(speed.value);
           }
+          if (!preloaded.value.isPlaying) {
+            await preloaded.play();
+          }
+          unawaited(refreshMediaTracks());
           // 先清退列表后台预加载；整片全量缓存待首帧推进后由 _onPlayerValueChanged 统一启动。
           PreloadService.instance.cancelSpeculativeNativePreloads();
           _fetchDetailSilently(
@@ -2272,15 +2421,16 @@ class PlayerController extends GetxController {
         );
         AppLogger.i('Player', '📺 写入 video.value（准备触发界面重建）');
         video.value = updated;
-        relatedVideos.assignAll(detail.relatedVideos);
-        _captureLockedRelatedPlaylist(updated, detail.relatedVideos);
+        _applyRelatedVideos(updated, detail.relatedVideos);
         AppLogger.i(
           'Player',
-          '📚 相关推荐已写入（${detail.relatedVideos.length} 条），开始预加载',
+          '📚 相关推荐已写入（${relatedVideos.length} 条），开始预加载',
         );
-        if (source is Site91Source && detail.video.title.isEmpty) {
+        if ((source is Site91Source && detail.video.title.isEmpty) ||
+            ((source is TaiAvSource || source is Site91MdSource) &&
+                detail.relatedVideos.isEmpty)) {
           unawaited(
-            _applySite91DetailEnrichmentLater(
+            _applyDetailEnrichmentLater(
               source,
               targetUrl,
               updated,
@@ -2377,16 +2527,13 @@ class PlayerController extends GetxController {
                 : currentVideo.author,
           );
           sourceVariants.assignAll(detail.variants);
-          relatedVideos.assignAll(detail.relatedVideos);
-          _captureLockedRelatedPlaylist(currentVideo, detail.relatedVideos);
-          // 91 deliberately returns the stream URL first and enriches page
-          // metadata/recommendations asynchronously. The normal resolution
-          // branch awaits that enrichment, but the pre-open/direct-URL branches
-          // arrive here first and otherwise leave the related list empty for
-          // the lifetime of the page.
-          if (source is Site91Source && detail.video.title.isEmpty) {
+          _applyRelatedVideos(currentVideo, detail.relatedVideos);
+          // 91、TaiAV 与 91麻豆会先返回播放地址实现秒开，再在后台解析完整标题与相关推荐。
+          if ((source is Site91Source && detail.video.title.isEmpty) ||
+              ((source is TaiAvSource || source is Site91MdSource) &&
+                  detail.relatedVideos.isEmpty)) {
             unawaited(
-              _applySite91DetailEnrichmentLater(
+              _applyDetailEnrichmentLater(
                 source,
                 targetUrl,
                 currentVideo,
@@ -2418,14 +2565,19 @@ class PlayerController extends GetxController {
     }());
   }
 
-  Future<void> _applySite91DetailEnrichmentLater(
-    Site91Source source,
+  Future<void> _applyDetailEnrichmentLater(
+    VideoSource source,
     String targetUrl,
     VideoItem owner,
     int generation,
   ) async {
     try {
-      final detail = await source.waitForDetailEnrichment(targetUrl);
+      final VideoDetail? detail = switch (source) {
+        Site91Source s => await s.waitForDetailEnrichment(targetUrl),
+        TaiAvSource s => await s.waitForDetailEnrichment(targetUrl),
+        Site91MdSource s => await s.waitForDetailEnrichment(targetUrl),
+        _ => null,
+      };
       if (isClosed ||
           detail == null ||
           generation != _videoSwitchGeneration ||
@@ -2444,12 +2596,17 @@ class PlayerController extends GetxController {
         viewsStr: detail.video.viewsStr ?? current.viewsStr,
       );
       video.value = enriched;
-      sourceVariants.assignAll(detail.variants);
-      relatedVideos.assignAll(detail.relatedVideos);
-      AppLogger.i('Player', '91 播放详情已补齐：相关推荐 ${detail.relatedVideos.length} 条');
+      if (detail.variants.isNotEmpty) {
+        sourceVariants.assignAll(detail.variants);
+      }
+      _applyRelatedVideos(enriched, detail.relatedVideos);
+      AppLogger.i(
+        'Player',
+        '${source.id} 播放详情已补齐：相关推荐 ${detail.relatedVideos.length} 条',
+      );
       update();
     } catch (e) {
-      AppLogger.w('Player', '91 播放详情后台补齐失败（不影响播放）: $e');
+      AppLogger.w('Player', '${source.id} 播放详情后台补齐失败（不影响播放）: $e');
     }
   }
 
@@ -2491,6 +2648,9 @@ class PlayerController extends GetxController {
     try {
       if (isClosed || generation != _videoSwitchGeneration) return;
       error.value = null;
+      hasFirstFrame.value = false;
+      _lastPositionBroadcastAt = null;
+      _lastHistorySavedSec = -1;
       duration.value = Duration.zero;
       buffered.value = Duration.zero;
       position.value = Duration.zero;
@@ -2641,8 +2801,19 @@ class PlayerController extends GetxController {
     audioTracks.clear();
     videoTracks.clear();
     subtitlesEnabled.value = false;
-    relatedVideos.clear();
-    _lastHanimePositionUpdate = null;
+    if (_usesLockedRelatedPlaylist(newVideo) &&
+        lockedRelatedPlaylist.isNotEmpty) {
+      relatedVideos.assignAll(
+        lockedRelatedPlaylist
+            .where((v) => v.id != newVideo.id)
+            .toList(growable: false),
+      );
+    } else {
+      relatedVideos.clear();
+    }
+    _lastPositionBroadcastAt = null;
+    _lastHistorySavedSec = -1;
+    hasFirstFrame.value = false;
     buffered.value = Duration.zero;
     _pendingSeekPosition = Duration.zero;
     await _prepareAndOpen(newVideo);
@@ -2701,8 +2872,9 @@ class PlayerController extends GetxController {
     _pendingSeekPosition = clamped;
     _lastDoubleTapTime = DateTime.now();
     _requestSeek(clamped);
-    showControls.value = false;
-    _hideTimer?.cancel();
+    if (showControls.value) {
+      _startHideControlsTimer();
+    }
   }
 
   void seek(Duration target) {
@@ -2745,7 +2917,9 @@ class PlayerController extends GetxController {
   void _requestSeek(Duration target) {
     final controller = _videoPlayerController;
     if (controller == null) return;
+    _notifyProxySeek(target);
     _pendingVisualSeekTarget = target;
+    _pendingVisualSeekOrigin = controller.value.position;
     _pendingVisualSeekAt = DateTime.now();
     // Keep the thumb at the requested location while ExoPlayer moves the demuxer.
     position.value = target;
@@ -2760,10 +2934,29 @@ class PlayerController extends GetxController {
     );
   }
 
+  Future<void> _restoreSavedSpeed() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getDouble(_kPlaybackSpeedKey);
+      final effective = (saved != null && saved >= 0.5 && saved <= 2.0) ? saved : 1.0;
+      _cachedPlaybackSpeed = effective;
+      if (!isClosed && !_speedModifiedInSession && !isSpeeding.value) {
+        speed.value = effective;
+        await _videoPlayerController?.setPlaybackSpeed(effective);
+      }
+    } catch (_) {}
+  }
+
   Future<void> setSpeed(double value) async {
+    _speedModifiedInSession = true;
+    _cachedPlaybackSpeed = value;
     speed.value = value;
     await _videoPlayerController?.setPlaybackSpeed(value);
     pingControls();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setDouble(_kPlaybackSpeedKey, value);
+    } catch (_) {}
   }
 
   Future<void> refreshMediaTracks() async {
@@ -2862,10 +3055,16 @@ class PlayerController extends GetxController {
     );
     if (_activeControllers.isEmpty) {
       PreloadService.instance.setPlaybackActive(false);
+      HlsCacheProxy.instance.setPlaybackPaused(false);
+      HlsCacheProxy.instance.onProgressUpdate = null;
       HlsCacheProxy.instance.stopCurrentAcceleration();
+      HanimeMp4RangeProxy.instance.setPlaybackPaused(false);
       HanimeMp4RangeProxy.instance.setPrefetchEnabled(false);
-    HanimeMp4RangeProxy.instance.onProgressUpdate = null;
-    playlistDrawerScrollController.dispose();
+      HanimeMp4RangeProxy.instance.onProgressUpdate = null;
+    }
+    if (!_playlistScrollDisposed) {
+      _playlistScrollDisposed = true;
+      playlistDrawerScrollController.dispose();
     }
     _hideTimer?.cancel();
     _brightnessTimer?.cancel();
@@ -2875,12 +3074,10 @@ class PlayerController extends GetxController {
     _seekFeedbackTimer?.cancel();
     unawaited(_media3PreloadSubscription?.cancel());
     _media3PreloadSubscription = null;
-    try {
-      FlutterVolumeController.removeListener();
-    } catch (_) {
-      // best-effort 反注册：onClose 阶段失败无后果（进程即将回收该控制器）。
-    }
     if (_activeControllers.isEmpty) {
+      try {
+        FlutterVolumeController.removeListener();
+      } catch (_) {}
       unawaited(
         FlutterVolumeController.updateShowSystemUI(true)
             .catchError((Object _) {}),

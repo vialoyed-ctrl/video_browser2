@@ -18,6 +18,38 @@ class Hanime1WebSession {
       <int, Completer<Hanime1AccountPage?>>{};
   int _fetchSeq = 0;
   bool _sessionPrimed = false;
+  Timer? _idleParkTimer;
+
+  void _resetIdleParkTimer() {
+    _idleParkTimer?.cancel();
+    _idleParkTimer = Timer(const Duration(minutes: 2), () {
+      unawaited(park());
+    });
+  }
+
+  /// Releases the background WebView renderer/JS timers when idle or backgrounded.
+  Future<void> park() async {
+    _idleParkTimer?.cancel();
+    _idleParkTimer = null;
+    final webView = _webView;
+    _webView = null;
+    _sessionPrimed = false;
+    _pageDone = true;
+    final pageCompleter = _pageCompleter;
+    _pageCompleter = null;
+    if (pageCompleter != null && !pageCompleter.isCompleted) {
+      pageCompleter.complete((status: null, path: '', html: ''));
+    }
+    for (final completer in _fetchCompleters.values.toList()) {
+      if (!completer.isCompleted) completer.complete(null);
+    }
+    _fetchCompleters.clear();
+    if (webView != null) {
+      try {
+        await webView.loadRequest(Uri.parse('about:blank'));
+      } catch (_) {}
+    }
+  }
 
   static bool isSite(Uri? uri) =>
       uri?.scheme == 'https' && uri?.host == 'hanime1.me' && uri?.port == 443;
@@ -42,6 +74,7 @@ class Hanime1WebSession {
   }
 
   Future<Hanime1AccountPage> get(Uri uri) {
+    _resetIdleParkTimer();
     final key = uri.toString();
     final existing = _inFlight[key];
     if (existing != null) return existing;
@@ -187,6 +220,9 @@ class Hanime1WebSession {
       } catch (_) {
         if (!_sessionPrimed) {
           _webView = null;
+          try {
+            await webView.loadRequest(Uri.parse('about:blank'));
+          } catch (_) {}
         }
         rethrow;
       } finally {

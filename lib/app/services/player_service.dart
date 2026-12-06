@@ -56,6 +56,7 @@ class PlayerService {
     if (_preloadedItem?.id == item.id &&
         _preloadedUrl != null &&
         _preloadedController != null &&
+        !_preloadedController!.value.hasError &&
         PreloadService.instance.isFreshPlaybackUrl(item, _preloadedUrl!)) {
       final elapsed = _preOpenTime != null
           ? DateTime.now().difference(_preOpenTime!).inMilliseconds
@@ -136,6 +137,17 @@ class PlayerService {
     if (host.contains('phncdn') || host.contains('pornhub')) {
       return 'https://cn.pornhub.com/';
     }
+    if (host.contains('hanime1') ||
+        host.contains('hembed') ||
+        host.contains('hstream')) {
+      return provided ?? 'https://hanime1.me/';
+    }
+    if (host.contains('taiav')) {
+      return provided ?? 'https://taiav.com/';
+    }
+    if (host.contains('91md') || host.contains('madou')) {
+      return provided ?? 'https://91md.me/';
+    }
     return provided ?? 'https://91porny.com/';
   }
 
@@ -185,17 +197,17 @@ class PlayerService {
       );
     }
 
-    final isHanimeMp4 =
+    final isMp4 =
         item != null &&
         HanimeMp4RangeProxy.isMp4Url(effectivePlayUrl) &&
         HanimeMp4RangeProxy.instance.port > 0;
 
-    if (!isHanimeMp4) {
+    if (!isMp4) {
       // Give bandwidth back to the active HLS player and stop any Hanime
       // look-ahead started for the previously selected item.
       HanimeMp4RangeProxy.instance.setPrefetchEnabled(false);
     }
-    if (isHanimeMp4) {
+    if (isMp4) {
       final rangeProxy = HanimeMp4RangeProxy.instance;
       rangeProxy.setPrefetchEnabled(isFullSpeed);
       if (isFullSpeed) {
@@ -204,7 +216,7 @@ class PlayerService {
           videoId: item.id,
           referer: referer ?? item.detailUrl ?? 'https://hanime1.me/',
         );
-        AppLogger.i('PlayerService', 'Hanime1 MP4 使用 Range 代理并发预取');
+        AppLogger.i('PlayerService', 'MP4 使用 Range 代理并发预取');
         return VideoPlayerController.networkUrl(
           Uri.parse(rangeUrl),
           httpHeaders: headers,

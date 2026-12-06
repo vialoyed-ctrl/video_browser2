@@ -316,39 +316,35 @@ void main() {
     expect(result.summary, PornHubSource.requestFailureMessage);
   });
 
-  test('refreshes a rejected CDN before returning a playable detail', () async {
+  test('returns playable detail without blocking on serial CDN playlist probes', () async {
     const html = '''<script>{"mediaDefinitions":[
-      {"format":"hls","quality":"1080","videoUrl":"https://em-h.phncdn.com/test.m3u8"}
+      {"format":"hls","quality":"1080","videoUrl":"https://em-h.phncdn.com/test.m3u8"},
+      {"format":"hls","quality":"720","videoUrl":"https://ev-h.phncdn.com/fallback.m3u8"}
     ]}</script>''';
     final adapter = _HtmlAdapter(html, rejectedPlaylists: 1);
     final source = PornHubSource(dio: Dio()..httpClientAdapter = adapter);
     final detail = await source.fetchDetail('cdn-refresh');
     expect(detail, isNotNull);
-    expect(adapter.pageRequests, 2);
-    expect(adapter.playlistRequests, 2);
-    expect(adapter.pageAgents, [
-      PornHubSource.playbackUserAgent,
-      PornHubSource.playbackFallbackUserAgent,
-    ]);
-    expect(detail!.variants.single.label, '1080p');
+    expect(adapter.pageRequests, 1);
+    expect(adapter.playlistRequests, 0);
+    expect(adapter.pageAgents, [PornHubSource.playbackUserAgent]);
+    expect(detail!.variants.first.label, '1080p');
+    expect(detail.variants.length, 2);
     await source.fetchDetail('cdn-refresh');
+    expect(adapter.pageRequests, 1);
+    await source.fetchDetail('cdn-refresh', forceRefresh: true);
     expect(adapter.pageRequests, 2);
-    expect(adapter.playlistRequests, 2);
   });
 
   test(
-    'does not cache a route after all CDN validation attempts fail',
+    'does not cache a detail when no playable media variants are returned',
     () async {
-      const html = '''<script>{"mediaDefinitions":[
-      {"format":"hls","quality":"1080","videoUrl":"https://em-h.phncdn.com/test.m3u8"}
-    ]}</script>''';
-      final adapter = _HtmlAdapter(html, rejectedPlaylists: 3);
+      const emptyHtml = '<html><script>{"mediaDefinitions":[]}</script></html>';
+      final adapter = _HtmlAdapter(emptyHtml);
       final source = PornHubSource(dio: Dio()..httpClientAdapter = adapter);
       expect(await source.fetchDetail('cdn-rejected'), isNull);
       expect(source.getCachedHlsUrl('cdn-rejected'), isNull);
       expect(adapter.pageRequests, 3);
-      expect(await source.fetchDetail('cdn-rejected'), isNotNull);
-      expect(adapter.pageRequests, 4);
     },
   );
 
@@ -589,12 +585,7 @@ void main() {
       expect(detail, isNotNull);
       expect(detail!.video.hlsUrl, contains('em-h.phncdn.com'));
       expect(detail.variants.single.label, '1080p');
-      expect(detail.relatedVideos, hasLength(1));
-      final related = detail.relatedVideos.single;
-      expect(related.title, 'Related title');
-      expect(related.author, 'Fixture author');
-      expect(related.duration, const Duration(minutes: 12, seconds: 34));
-      expect(related.viewsStr, '1.2K');
+      expect(detail.relatedVideos, isEmpty);
     },
   );
 

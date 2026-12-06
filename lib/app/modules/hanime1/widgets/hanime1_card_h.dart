@@ -102,25 +102,31 @@ class Hanime1CardH extends StatelessWidget {
 
         return InkWell(
           borderRadius: BorderRadius.circular(10),
-          onTap:
-              onTap ??
-              () {
-                // 播放清单不是视频：它没有 m3u8，丢给播放器只会解析失败。
-                if (_isPlaylist) {
-                  final playlistId =
-                      Uri.tryParse(video.detailUrl ?? '')
-                          ?.queryParameters['list'] ??
-                      '';
-                  AppNavigator.toHanime1Playlist(playlistId);
-                  return;
-                }
-                AppNavigator.toPlayer(video);
-              },
+          onTap: () {
+            PreloadService.instance.cancelTouchPrewarm();
+            if (onTap != null) {
+              onTap!();
+              return;
+            }
+            // 播放清单不是视频：它没有 m3u8，丢给播放器只会解析失败。
+            if (_isPlaylist) {
+              final playlistId =
+                  Uri.tryParse(video.detailUrl ?? '')
+                      ?.queryParameters['list'] ??
+                  '';
+              AppNavigator.toHanime1Playlist(playlistId);
+              return;
+            }
+            AppNavigator.toPlayer(video);
+          },
+          onTapCancel: PreloadService.instance.cancelTouchPrewarm,
           onTapDown: (_) {
             // 播放清单没有可预加载的流，跳过预嗅探（否则会白发一次请求）。
             if (_isPlaylist) return;
-            PreloadService.instance.touchDown(video);
-            PlayerService.instance.preOpen(video);
+            PreloadService.instance.scheduleTouchPrewarm(video, () {
+              PreloadService.instance.touchDown(video);
+              PlayerService.instance.preOpen(video);
+            });
           },
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -443,11 +449,17 @@ class Hanime1PosterCard extends StatelessWidget {
 
     return InkWell(
       borderRadius: BorderRadius.circular(2),
-      onTap: onTap ?? () => AppNavigator.toPlayer(video),
+      onTap: () {
+        PreloadService.instance.cancelTouchPrewarm();
+        (onTap ?? () => AppNavigator.toPlayer(video))();
+      },
+      onTapCancel: PreloadService.instance.cancelTouchPrewarm,
       onTapDown: onTap == null
           ? (_) {
-              PreloadService.instance.touchDown(video);
-              PlayerService.instance.preOpen(video);
+              PreloadService.instance.scheduleTouchPrewarm(video, () {
+                PreloadService.instance.touchDown(video);
+                PlayerService.instance.preOpen(video);
+              });
             }
           : null,
       child: ClipRRect(

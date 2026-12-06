@@ -31,10 +31,14 @@ class PornHubCreatorController extends ChangeNotifier {
 
   void selectClips(bool value) {
     if (_disposed || _clips == value) return;
+    _request++;
     _change(() {
       _clips = value;
       _items.clear();
+      _page = 1;
+      _loading = false;
       _hasMore = true;
+      _replacementGeneration++;
     });
   }
 

@@ -74,9 +74,9 @@ class PornHubVerificationSession {
   }
 
   Future<String?> _verify(Uri uri, String userAgent) async {
+    final webView = WebViewController();
     try {
       final previousCookie = await read(uri);
-      final webView = WebViewController();
       await webView.setJavaScriptMode(JavaScriptMode.unrestricted);
       await webView.setUserAgent(userAgent);
       await webView.setNavigationDelegate(NavigationDelegate(
@@ -100,6 +100,11 @@ class PornHubVerificationSession {
       }
     } catch (_) {
       return null;
+    } finally {
+      try {
+        await webView.setNavigationDelegate(NavigationDelegate());
+        await webView.loadRequest(Uri.parse('about:blank'));
+      } catch (_) {}
     }
     return null;
   }

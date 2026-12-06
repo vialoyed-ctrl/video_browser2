@@ -8,6 +8,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:get/get.dart';
 
@@ -336,7 +337,7 @@ class Hanime1Controller extends GetxController {
         }
       }
     }
-    isLoadingRanking.value = rankingVideos.isEmpty;
+    isLoadingRanking.value = append || rankingVideos.isEmpty;
     try {
       final pageData = await _source.fetchRankingList(
         sortName,
@@ -364,7 +365,8 @@ class Hanime1Controller extends GetxController {
         if (isClosed || !rankingPaging.isCurrent(request)) return;
       }
       if (append) {
-        rankingVideos.addAll(pageData.items);
+        final seen = rankingVideos.map((v) => v.id).toSet();
+        rankingVideos.addAll(pageData.items.where((v) => seen.add(v.id)));
       } else {
         rankingVideos.assignAll(pageData.items);
         if (prevRankIds.isNotEmpty) {
@@ -436,8 +438,22 @@ class Hanime1Controller extends GetxController {
       selectedCreator.value = creatorQuery;
     }
     subscriptionsError.value = null;
-    final subSnapKey = 'h1_subs::${selectedCreator.value ?? 'ALL'}';
-    if (requestedPage == 1 && !append && !forceRefresh) {
+    final uid = Get.isRegistered<Hanime1AuthService>() && Hanime1AuthService.to.isLoggedIn.value
+        ? Hanime1AuthService.to.userId.value.trim()
+        : '';
+    final subSnapKey = uid.isEmpty
+        ? null
+        : 'h1_subs_v2::${jsonEncode([
+            uid,
+            selectedCreator.value,
+            subscriptionGenre.value,
+            subscriptionSort.value,
+            subscriptionDate.value,
+            subscriptionDuration.value,
+            subscriptionTags.toList(growable: false),
+            subscriptionBroad.value,
+          ])}';
+    if (subSnapKey != null && requestedPage == 1 && !append && !forceRefresh) {
       final snap = await DiskJsonSnapshotCache.instance.readJson(subSnapKey);
       if (isClosed || !subscriptionsPaging.isCurrent(request)) return;
       final rawItems = snap?['v'];
@@ -471,11 +487,11 @@ class Hanime1Controller extends GetxController {
             totalPages: 1,
           );
           subVideos.assignAll(cachedItems);
-          AppLogger.i('Hanime1', '⚡ 订阅页极简 JSON 快照秒开 ($subSnapKey): ${cachedItems.length} 条');
+          AppLogger.i('Hanime1', '⚡ 订阅页极简 JSON 快照秒开: ${cachedItems.length} 条');
         }
       }
     }
-    isLoadingSub.value = subVideos.isEmpty;
+    isLoadingSub.value = append || subVideos.isEmpty;
 
     try {
       final data = await _source.fetchSubscriptionsData(
@@ -501,7 +517,8 @@ class Hanime1Controller extends GetxController {
       subData.value = data;
       subscriptionsPaging.recordSuccess(append: append);
       if (append) {
-        subVideos.addAll(data.items);
+        final seen = subVideos.map((v) => v.id).toSet();
+        subVideos.addAll(data.items.where((v) => seen.add(v.id)));
       } else {
         subVideos.assignAll(data.items);
         if (prevSubIds.isNotEmpty) {
@@ -509,10 +526,9 @@ class Hanime1Controller extends GetxController {
             DiskJsonSnapshotCache.countAdded(prevSubIds, data.items.map((e) => e.id)),
           );
         }
-        if (requestedPage == 1 && data.items.isNotEmpty) {
-          final snapKey = 'h1_subs::${selectedCreator.value ?? 'ALL'}';
+        if (requestedPage == 1 && data.items.isNotEmpty && subSnapKey != null) {
           unawaited(
-            DiskJsonSnapshotCache.instance.writeJson(snapKey, <String, dynamic>{
+            DiskJsonSnapshotCache.instance.writeJson(subSnapKey, <String, dynamic>{
               'ts': DateTime.now().millisecondsSinceEpoch,
               'c': data.creators
                   .map(
@@ -558,18 +574,8 @@ class Hanime1Controller extends GetxController {
     _subPage = 1;
     _creatorDebounce?.cancel();
     subscriptionsPaging.replacementGeneration.value++;
-    final snapKey = 'hanime1_sub_${creatorName ?? 'ALL'}';
-    final mem = DiskJsonSnapshotCache.instance.peekMemory(snapKey);
-    if (mem != null && mem['items'] is List && (mem['items'] as List).isNotEmpty) {
-      final cached = (mem['items'] as List)
-          .whereType<Map>()
-          .map((e) => DiskJsonSnapshotCache.decodeCompactVideo(Map<String, dynamic>.from(e)))
-          .toList(growable: false);
-      subVideos.assignAll(cached);
-    } else {
-      subVideos.clear();
-      isLoadingSub.value = true;
-    }
+    subVideos.clear();
+    isLoadingSub.value = true;
     unawaited(loadSubscriptions(creatorQuery: creatorName));
   }
 
@@ -625,7 +631,15 @@ class Hanime1Controller extends GetxController {
     if (uid.isEmpty) {
       isLoadingProfile.value = true;
       profileError.value = null;
-      uid = (await auth.ensureUserId(force: force)).trim();
+      try {
+        uid = (await auth.ensureUserId(force: force)).trim();
+      } catch (e) {
+        if (!isClosed) {
+          profileError.value = '恢复用户会话失败：$e';
+          isLoadingProfile.value = false;
+        }
+        return;
+      }
       if (isClosed) return;
       if (!auth.isLoggedIn.value) {
         clearUserProfile();

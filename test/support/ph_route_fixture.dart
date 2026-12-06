@@ -56,6 +56,16 @@ class PhRouteFixture extends PornHubSource {
   }
 
   @override
+  Future<PornHubCreatorProfile> fetchAccountCreatorProfile(String path) async =>
+      routeProfile;
+
+  @override
+  Future<PornHubPlaylistDetails> fetchPersonalPlaylistDetails(
+    String id, {
+    bool forceRefresh = false,
+  }) async => routeDetails;
+
+  @override
   Future<PornHubPlaylistDetails> fetchPlaylistDetails(
     String id, {
     bool forceRefresh = false,

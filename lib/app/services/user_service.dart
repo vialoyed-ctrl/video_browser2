@@ -174,9 +174,6 @@ class UserService extends GetxService {
       ),
     );
     // 最多保留 200 条
-    if (history.length > 200) {
-      history.removeRange(200, history.length);
-    }
     _save();
   }
 

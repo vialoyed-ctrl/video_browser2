@@ -95,7 +95,14 @@ void main() {
     final detail = await source.fetchDetail(
       '/index.php/vod/play/id/1/sid/1/nid/1.html',
     );
-    expect(detail!.relatedVideos.map((v) => v.title), ['Sample 2', 'Sample 3']);
+    expect(detail, isNotNull);
+    final enriched = await source.waitForDetailEnrichment(
+      '/index.php/vod/play/id/1/sid/1/nid/1.html',
+    );
+    expect(enriched!.relatedVideos.map((v) => v.title), [
+      'Sample 2',
+      'Sample 3',
+    ]);
   });
   test('search uses fresh official query, scoped pagination and exact card order', () async {
     final adapter = _Pages();

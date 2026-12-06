@@ -59,9 +59,8 @@ class AppendPaginationFooter extends StatelessWidget {
       }
       final number = numbers[i];
       chips.add(
-        SizedBox(
-          width: 44,
-          height: 44,
+        ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
           child: Material(
             color: number == displayPage
                 ? Theme.of(context).colorScheme.primaryContainer
@@ -87,9 +86,14 @@ class AppendPaginationFooter extends StatelessWidget {
               onLongPress: loading || onJump == null
                   ? null
                   : () => _jump(context),
-              child: Center(
+              child: Container(
+                height: 44,
+                alignment: Alignment.center,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
                 child: Text(
                   '$number',
+                  maxLines: 1,
+                  softWrap: false,
                   style: TextStyle(
                     fontWeight: number == displayPage
                         ? FontWeight.w700

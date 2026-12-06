@@ -163,8 +163,22 @@ class TaiAvSource implements VideoSource {
   );
   final Map<String, _CachedDetailEntry> _detailCache =
       <String, _CachedDetailEntry>{};
+  final Map<String, Future<VideoDetail?>> _detailEnrichmentJobs =
+      <String, Future<VideoDetail?>>{};
   final Map<String, List<VideoItem>> _episodesCache =
       <String, List<VideoItem>>{};
+
+  /// 等待快速起播后的后台 HTML 详情解析完成（返回含相关推荐的完整详情）。
+  Future<VideoDetail?> waitForDetailEnrichment(String videoIdOrUrl) async {
+    final cleanId = _extractHexId(videoIdOrUrl);
+    final job = _detailEnrichmentJobs[cleanId];
+    if (job != null) return job;
+    final cached = _detailCache[cleanId];
+    if (cached != null && cached.detail.relatedVideos.isNotEmpty) {
+      return cached.detail;
+    }
+    return null;
+  }
 
   static bool _shouldPersistPath(String path) {
     if (path.contains('/random') ||
@@ -417,6 +431,8 @@ class TaiAvSource implements VideoSource {
     // 并发启动详情页 HTML 与轻接口拉流，但只等待轻接口 hlsUrl，拿到立刻起播
     final htmlFuture = _getHtml(detailPath, referer: '$initialBase/', forceRefresh: forceRefresh)
         .timeout(const Duration(seconds: 6), onTimeout: () => '');
+    // The stream request can fail before the independently started page request.
+    unawaited(htmlFuture.then<void>((_) {}, onError: (Object error, StackTrace stackTrace) {}));
     final hlsUrl = await _fetchMovieStream(
       cleanId: cleanId,
       referer: refererUrl,
@@ -434,12 +450,15 @@ class TaiAvSource implements VideoSource {
         ),
         variants: <VideoVariant>[VideoVariant(label: '1280p', url: hlsUrl)],
       );
-      _detailCache[cleanId] = _CachedDetailEntry(detail: quickDetail, cachedAt: DateTime.now());
-      unawaited(() async {
+      final quickEntry = _CachedDetailEntry(detail: quickDetail, cachedAt: DateTime.now());
+      _detailCache[cleanId] = quickEntry;
+      late final Future<VideoDetail?> enrichmentJob;
+      enrichmentJob = () async {
         try {
           final detailHtml = await htmlFuture;
-          if (detailHtml.isEmpty) return;
+          if (detailHtml.isEmpty) return null;
           final combined = await _runParseTaiAvDetailAndEpisodesHtml(detailHtml, cleanId, _activeBaseUrl);
+          if (!identical(_detailCache[cleanId], quickEntry)) return null;
           if (combined.episodes.length > 1) {
             _episodesCache[cleanId] = combined.episodes;
           }
@@ -449,8 +468,17 @@ class TaiAvSource implements VideoSource {
             relatedVideos: combined.detail.relatedVideos,
           );
           _detailCache[cleanId] = _CachedDetailEntry(detail: full, cachedAt: DateTime.now());
-        } catch (_) {}
-      }());
+          return full;
+        } catch (_) {
+          return null;
+        } finally {
+          if (identical(_detailEnrichmentJobs[cleanId], enrichmentJob)) {
+            _detailEnrichmentJobs.remove(cleanId);
+          }
+        }
+      }();
+      _detailEnrichmentJobs[cleanId] = enrichmentJob;
+      unawaited(enrichmentJob);
       return quickDetail;
     }
 
@@ -626,9 +654,14 @@ class TaiAvSource implements VideoSource {
       return _resolveAbsoluteUrl(rawM3u8, _activeBaseUrl);
     }();
 
-    _inFlightRequests[dedupKey] = future;
-    future.whenComplete(() => _inFlightRequests.remove(dedupKey));
-    return future;
+    late final Future<String> trackedFuture;
+    trackedFuture = future.whenComplete(() {
+      if (identical(_inFlightRequests[dedupKey], trackedFuture)) {
+        _inFlightRequests.remove(dedupKey);
+      }
+    });
+    _inFlightRequests[dedupKey] = trackedFuture;
+    return trackedFuture;
   }
 
   void _throwIfBlockedOrError({

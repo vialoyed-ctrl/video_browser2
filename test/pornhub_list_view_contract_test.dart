@@ -69,7 +69,7 @@ void main() {
     tester.view.physicalSize = Size(width, 900);
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.view.resetPhysicalSize);
-    final path = sorted ? '/video?o=ht' : '/fixture';
+    final path = sorted ? PornHubController.hotPath : '/fixture';
     final state = controller.stateOf(path);
     if (!empty) state.items.assignAll(videos('first'));
     state.hasMore.value = false;
@@ -167,21 +167,27 @@ void main() {
       controller.stateOf('/video?o=mv').items.assignAll(videos('cached'));
       controller.stateOf('/video?o=mv').hasMore.value = false;
       await tester.tap(find.text('最多观看'));
-      await tester.pump();
-      expect(source.arguments.single, ('/video?o=mv', 1));
+      await tester.pumpAndSettle();
+      expect(source.arguments, isEmpty);
       expect(
         tester
-            .widget<CustomScrollView>(find.byType(CustomScrollView))
-            .controller,
-        same(scroll),
+            .widgetList<CustomScrollView>(find.byType(CustomScrollView))
+            .any((v) => identical(v.controller, scroll)),
+        isTrue,
       );
       expect(find.text('Fixture cached 0'), findsOneWidget);
+      await tester.tap(find.text('最新'));
+      await tester.pumpAndSettle();
+      expect(source.arguments.single, ('/video?o=cm', 1));
       source.requests.single.complete(
         VideoPage(items: videos('fresh'), page: 1, hasMore: false),
       );
       await tester.pumpAndSettle();
       expect(find.text('Fixture fresh 0'), findsOneWidget);
-      expect(controller.stateOf('/video?o=ht').items.first.id, 'first-0');
+      expect(
+        controller.stateOf(PornHubController.hotPath).items.first.id,
+        'first-0',
+      );
     },
   );
   testWidgets('inactive retained footer cannot load the next page', (

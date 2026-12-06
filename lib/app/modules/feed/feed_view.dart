@@ -3,7 +3,8 @@ library;
 
 import 'package:flutter/material.dart';
 
-import '../../widgets/pull_to_next_page.dart';
+import '../../widgets/append_pagination_footer.dart';
+import '../../widgets/retained_page_sliver.dart';
 
 import '../../core/app_theme.dart';
 
@@ -156,21 +157,31 @@ class FeedView extends StatelessWidget {
 
                 return RefreshIndicator(
                   onRefresh: () => controller.loadData(reset: true),
-                  child: PullToNextPage(
-                    hasNext:
-                        controller.currentPage.value <
-                        controller.totalPages.value,
-                    isLoading: controller.isLoading.value,
-                    onNext: controller.nextPage,
-                    child: CustomScrollView(
-                      controller: controller.scrollController,
-                      physics: const AlwaysScrollableScrollPhysics(
-                        parent: BouncingScrollPhysics(),
-                      ),
-                      slivers: [
-                        // 动态视频智能自适应网格（2~5 列）
-                        VideoGridSliver(
-                          items: controller.displayVideos,
+                  child: CustomScrollView(
+                    controller: controller.scrollController,
+                    physics: const AlwaysScrollableScrollPhysics(
+                      parent: BouncingScrollPhysics(),
+                    ),
+                    slivers: [
+                      RetainedPageSliver(
+                        key: ValueKey('feed:${controller.selectedAuthor.value}'),
+                        items: List.of(controller.displayVideos),
+                        page: controller.currentPage.value,
+                        preserveEmptyAppend: controller.lastLoadWasAppend,
+                        replacementGeneration: controller.replacementGeneration.value,
+                        footer: Obx(
+                          () => AppendPaginationFooter(
+                            page: controller.currentPage.value,
+                            totalPages: controller.totalPages.value,
+                            hasMore: controller.hasMore,
+                            loading: controller.isLoadingMore.value,
+                            error: controller.loadMoreError.value,
+                            onNext: controller.nextPage,
+                            onJump: controller.goToPage,
+                          ),
+                        ),
+                        gridBuilder: (pageItems) => VideoGridSliver(
+                          items: pageItems,
                           availableWidth: MediaQuery.sizeOf(context).width,
                           padding: const EdgeInsets.all(6),
                           itemBuilder: (context, video) {
@@ -181,13 +192,8 @@ class FeedView extends StatelessWidget {
                             );
                           },
                         ),
-
-                        // 底部分页控制器栏（上一页 / 第 X / Y 页 / 下一页）
-                        SliverToBoxAdapter(
-                          child: _buildPaginationBar(context, controller),
-                        ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 );
               }),
@@ -316,147 +322,6 @@ class FeedView extends StatelessWidget {
         );
       }),
     );
-  }
-
-  /// 底部分页控制栏（每页 24 条）
-  Widget _buildPaginationBar(BuildContext context, FeedController controller) {
-    final theme = Theme.of(context);
-
-    return Obx(() {
-      final current = controller.currentPage.value;
-      final total = controller.totalPages.value;
-      final canPrev = current > 1 && !controller.isLoading.value;
-      final canNext = current < total && !controller.isLoading.value;
-
-      return Container(
-        margin: const EdgeInsets.fromLTRB(12, 10, 12, 24),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        decoration: BoxDecoration(
-          color: context.cSurface,
-          borderRadius: BorderRadius.circular(24),
-          border: Border.all(color: context.cBorder, width: 0.8),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            // 上一页
-            OutlinedButton.icon(
-              style: OutlinedButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 4,
-                ),
-              ),
-              onPressed: canPrev ? controller.previousPage : null,
-              icon: const Icon(Icons.arrow_back_ios, size: 12),
-              label: const Text('上一页', style: TextStyle(fontSize: 12)),
-            ),
-
-            // 页码与总数指示（点击可快速跳页）
-            InkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: total > 1
-                  ? () => _showPageJumpDialog(context, controller)
-                  : null,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      '第 $current / $total 页',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.bold,
-                        color: theme.colorScheme.primary,
-                      ),
-                    ),
-                    if (total > 1) ...[
-                      const SizedBox(width: 4),
-                      Icon(
-                        Icons.unfold_more,
-                        size: 14,
-                        color: theme.colorScheme.outline,
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-
-            // 下一页
-            FilledButton.icon(
-              style: FilledButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 4,
-                ),
-                backgroundColor: canNext
-                    ? theme.colorScheme.primary
-                    : context.cTextFaint,
-                foregroundColor: context.scheme.onPrimary,
-              ),
-              onPressed: canNext ? controller.nextPage : null,
-              iconAlignment: IconAlignment.end,
-              icon: const Icon(Icons.arrow_forward_ios, size: 12),
-              label: const Text('下一页', style: TextStyle(fontSize: 12)),
-            ),
-          ],
-        ),
-      );
-    });
-  }
-
-  void _showPageJumpDialog(BuildContext context, FeedController controller) {
-    final textCtrl = TextEditingController(
-      text: '${controller.currentPage.value}',
-    );
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('跳转到指定页', style: TextStyle(fontSize: 16)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('共有 ${controller.totalPages.value} 页（每页 24 条）'),
-            const SizedBox(height: 12),
-            TextField(
-              controller: textCtrl,
-              autofocus: true,
-              keyboardType: TextInputType.number,
-              decoration: InputDecoration(
-                labelText: '页码 (1 - ${controller.totalPages.value})',
-                isDense: true,
-                border: const OutlineInputBorder(),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final target = int.tryParse(textCtrl.text.trim());
-              if (target != null &&
-                  target >= 1 &&
-                  target <= controller.totalPages.value) {
-                Navigator.of(ctx).pop();
-                controller.goToPage(target);
-              } else {
-                AppToast.show('请输入有效的页码');
-              }
-            },
-            child: const Text('跳转'),
-          ),
-        ],
-      ),
-    ).whenComplete(textCtrl.dispose);
   }
 
   void _enqueue(VideoItem video) {

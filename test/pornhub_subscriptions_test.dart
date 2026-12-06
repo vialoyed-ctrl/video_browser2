@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:get/get.dart';
 import 'package:video_browser/app/data/models/pornhub_models.dart';
 import 'package:video_browser/app/data/models/video_item.dart';
@@ -24,6 +25,9 @@ class FeedSource extends PornHubSource {
       playlists;
   @override
   Future<VideoPage> fetchPlaylistVideos(String id, {int page = 1}) =>
+      request('playlist/$id', page);
+  @override
+  Future<VideoPage> fetchPersonalPlaylistVideos(String id, {int page = 1}) =>
       request('playlist/$id', page);
   @override
   Future<VideoPage> fetchCreatorClips(String path, {int page = 1}) async =>
@@ -60,21 +64,33 @@ void main() {
   late FeedSource source;
   late PornHubController controller;
   setUp(() {
+    SharedPreferences.setMockInitialValues({});
     Get.testMode = true;
     final auth = PornHubAuthService();
     auth.isLoggedIn.value = true;
     auth.username.value = 'tester';
     Get.put(auth);
     source = FeedSource();
-    controller = PornHubController(source)..currentTabIndex.value = 2;
+    controller = PornHubController(source)
+      ..currentTabIndex.value = 2
+      ..subscriptions.assignAll(const [
+        PornHubSubscription(name: 'c', path: '/model/c'),
+      ]);
   });
   tearDown(() async {
     controller.onClose();
     Get.reset();
   });
 
+  Future<void> flush() async {
+    for (var i = 0; i < 6; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+  }
+
   Future<void> seed() async {
     final task = controller.loadFeed(reset: true);
+    await flush();
     source.requests.last.result.complete(page('old'));
     await task;
   }
@@ -90,10 +106,14 @@ void main() {
     source.playlists = const [
       PornHubPlaylist(id: 'first', title: 'First', url: '/playlist/first'),
     ];
-    controller.selectedPlaylistId.value = 'deleted';
+    controller.mineSectionIndex.value = 2;
+    controller.selectedSavedPlaylistId.value = 'deleted';
     final task = controller.loadMyPlaylists();
-    await Future<void>.delayed(Duration.zero);
-    expect(controller.selectedPlaylistId.value, 'first');
+    await flush();
+    expect(controller.selectedSavedPlaylistId.value, 'first');
+    for (var i = 0; i < 20 && source.requests.isEmpty; i++) {
+      await flush();
+    }
     source.requests.last.result.complete(page('first-video'));
     await task;
     expect(controller.playlistVideos.single.id, 'first-video');
@@ -101,6 +121,7 @@ void main() {
   test('refresh retains content until successful replacement', () async {
     await seed();
     final task = controller.loadFeed(reset: true);
+    await flush();
     expect(controller.feedVideos.single.id, 'old');
     expect(controller.isLoadingFeed.value, true);
     source.requests.last.result.complete(page('new'));
@@ -113,7 +134,8 @@ void main() {
   ) async {
     source.counts['/model/c'] = 2;
     controller.selectCreator('/model/c');
-    await tester.pump(const Duration(milliseconds: 160));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
     await tester.pump();
     expect(source.countRequests, ['/model/c']);
     expect(controller.creatorCounts['/model/c'], 2);
@@ -126,6 +148,8 @@ void main() {
     expect(source.requests.length, 1);
     expect(controller.feedError.value, isNull);
     final refresh = controller.loadFeed(reset: true);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
     source.requests.last.result.complete(
       VideoPage(items: [video('2'), video('1')], page: 1, hasMore: false),
     );
@@ -136,6 +160,7 @@ void main() {
 
   test('official last page prevents extra requests without a count', () async {
     final task = controller.loadFeed(reset: true);
+    await flush();
     source.requests.last.result.complete(
       VideoPage(items: [video('last')], page: 1, hasMore: false),
     );
@@ -154,6 +179,7 @@ void main() {
       publishedAt: date,
     );
     final first = controller.loadFeed(reset: true);
+    await flush();
     source.requests.last.result.complete(
       VideoPage(
         items: [
@@ -174,6 +200,7 @@ void main() {
       'unknown',
     ]);
     final more = controller.loadMoreFeed();
+    await flush();
     source.requests.last.result.complete(
       VideoPage(
         items: [dated('new', '2026-10-04'), dated('middle', '2026-10-03')],
@@ -194,6 +221,7 @@ void main() {
   test('a single creator uses the same newest-first ordering', () async {
     controller.selectedCreator.value = '/model/c';
     final task = controller.loadFeed(reset: true);
+    await flush();
     source.requests.last.result.complete(
       VideoPage(
         items: [
@@ -223,6 +251,7 @@ void main() {
   test('failed refresh retains content and the next-page cursor', () async {
     await seed();
     final refresh = controller.loadFeed(reset: true);
+    await flush();
     source.requests.last.result.complete(
       const VideoPage(
         items: [],
@@ -234,20 +263,28 @@ void main() {
     await refresh;
     expect(controller.feedVideos.single.id, 'old');
     expect(controller.feedError.value, isNotNull);
+    final retry = controller.loadMoreFeed();
+    await flush();
+    expect(source.requests.last.page, 1);
+    source.requests.last.result.complete(page('refreshed'));
+    await retry;
+    expect(controller.feedVideos.map((v) => v.id), ['refreshed']);
     final more = controller.loadMoreFeed();
+    await flush();
     expect(source.requests.last.page, 2);
     source.requests.last.result.complete(page('next'));
     await more;
-    expect(controller.feedVideos.map((v) => v.id), ['old', 'next']);
+    expect(controller.feedVideos.map((v) => v.id), ['refreshed', 'next']);
   });
 
-  test('unexpected empty refresh keeps the existing videos', () async {
+  test('a valid empty refresh reflects an empty subscription page', () async {
     await seed();
     final task = controller.loadFeed(reset: true);
+    await flush();
     source.requests.last.result.complete(const VideoPage.empty());
     await task;
-    expect(controller.feedVideos.single.id, 'old');
-    expect(controller.feedError.value, contains('保留'));
+    expect(controller.feedVideos, isEmpty);
+    expect(controller.feedError.value, isNull);
   });
 
   test('rapid creator taps resolve only the last selection', () async {
@@ -255,7 +292,7 @@ void main() {
     controller.selectCreator('/model/b');
     controller.selectCreator('/model/c');
     expect(controller.isLoadingFeed.value, true);
-    await Future<void>.delayed(const Duration(milliseconds: 190));
+    await flush();
     expect(source.requests.length, 1);
     expect(source.requests.single.owner, '/model/c');
     source.requests.single.result.complete(page('c'));
@@ -266,8 +303,9 @@ void main() {
   test('a stale request cannot replace a newly selected creator', () async {
     controller.selectedCreator.value = '/model/a';
     final old = controller.loadFeed(reset: true);
+    await flush();
     controller.selectCreator('/model/b');
-    await Future<void>.delayed(const Duration(milliseconds: 190));
+    await flush();
     source.requests.last.result.complete(page('b'));
     await Future<void>.delayed(Duration.zero);
     source.requests.first.result.complete(page('a'));
@@ -279,6 +317,7 @@ void main() {
     await seed();
     final first = controller.loadMoreFeed();
     final second = controller.loadMoreFeed();
+    await flush();
     expect(source.requests.length, 2);
     source.requests.last.result.complete(page('next'));
     await Future.wait([first, second]);
