@@ -1020,21 +1020,8 @@ class _Hanime1VideoInfoState extends State<Hanime1VideoInfo> {
         child: Icon(Icons.movie_outlined, color: context.cTextFaint, size: 24),
       );
     }
-    return CachedNetworkImage(
-      imageUrl: thumb,
-      fit: BoxFit.cover,
-      // 清单卡封面宽约 190dp，取 400 足够（与首页卡片同一套解码尺寸策略）
-      memCacheWidth: 400,
-      httpHeaders: const {'Referer': 'https://hanime1.me/'},
-      placeholder: (_, _) => const SizedBox.expand(),
-      errorWidget: (_, _, _) => Center(
-        child: Icon(
-          Icons.broken_image_outlined,
-          color: context.cTextFaint,
-          size: 20,
-        ),
-      ),
-    );
+    return CachedNetworkImage(key: ValueKey(thumb), imageUrl: thumb, fit: BoxFit.cover, // 清单卡封面宽约 190dp，取 400 足够（与首页卡片同一套解码尺寸策略）
+      memCacheWidth: 400, httpHeaders: const {'Referer': 'https://hanime1.me/'}, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black));
   }
 
   /// `#playlist-footer` —— 「更多 {作者} 的影片」，底色同 `#playlist-top-block`。
@@ -1116,20 +1103,7 @@ class _Hanime1VideoInfoState extends State<Hanime1VideoInfo> {
       width: size,
       height: size,
       child: ClipOval(
-        child: CachedNetworkImage(
-          imageUrl: url,
-          fit: BoxFit.cover,
-          memCacheWidth: (size * 3).round(),
-          httpHeaders: const {'Referer': 'https://hanime1.me/'},
-          errorWidget: (_, _, _) => Container(
-            color: context.cImagePlaceholder,
-            child: Icon(
-              Icons.person,
-              size: size * 0.55,
-              color: context.cTextSub,
-            ),
-          ),
-        ),
+        child: CachedNetworkImage(key: ValueKey(url), imageUrl: url, fit: BoxFit.cover, memCacheWidth: (size * 3).round(), httpHeaders: const {'Referer': 'https://hanime1.me/'}, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black)),
       ),
     );
   }

@@ -249,14 +249,12 @@ class PreloadService {
 
   /// Approximate HLS segment duration used to translate the user's segment-count
   /// setting into a native Media3 preload window.
-  static const int _nativeSecondsPerSegment = 8;
 
   static const String _nativePreloadUserAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
   /// 用户已明确点击、正在等待进入播放的条目。
-  String? _nativeFullRequestedId;
 
   /// 已提交「头部窗口」预取的条目。
   final Set<String> _nativeHeadScheduled = <String>{};
@@ -266,40 +264,40 @@ class PreloadService {
       <String, _NativePreloadRequest>{};
 
   /// 已提交「全量」预取的条目。
-  String? _nativeFullScheduledId;
-  String? _nativeFullScheduledUrl;
-  bool _nativeFullActive = false;
-  int _nativeFullRequestGeneration = 0;
   StreamSubscription<Media3PreloadProgress>? _nativeProgressSubscription;
   Timer? _cacheStatsRefreshTimer;
   bool _cacheStatsRefreshInFlight = false;
   bool _cacheStatsRefreshPending = false;
 
   /// 记录用户已明确选定某条目 —— 之后它一旦解析出流地址，就走全量而非头部预取。
-  void markNativeFullRequested(VideoItem item) {
-    _nativeFullRequestedId = item.id;
-  }
-
   /// Reset third-module cache jobs when entering another player route.
   Future<void> resetPornHubNativePreloads() async {
-    _nativeFullRequestGeneration++;
-    _nativeFullRequestedId = null;
-    _nativeFullScheduledId = null;
-    _nativeFullScheduledUrl = null;
-    _nativeFullActive = false;
     _nativeHeadQueue.clear();
     _nativeHeadScheduled.clear();
     _nativeHeadActive.clear();
     await Media3CacheService.cancelAllPreloads();
   }
 
-  Future<void> stopPornHubNativePreload(String? videoId) async {
-    if (videoId == null || _nativeFullScheduledId != videoId) return;
-    _nativeFullRequestGeneration++;
-    _nativeFullRequestedId = null;
-    _nativeFullScheduledId = null;
-    _nativeFullScheduledUrl = null;
-    _nativeFullActive = false;
+  Future<void> stopPornHubNativePreload(String? videoId) =>
+      stopActiveNativePreload(videoId);
+
+  /// Cancel any speculative list head preloads so the active player gets 100% bandwidth.
+  void cancelSpeculativeNativePreloads() {
+    if (!Platform.isAndroid) return;
+    if (_nativeHeadQueue.isEmpty && _nativeHeadActive.isEmpty) return;
+    final activeIds = _nativeHeadActive.keys.toList(growable: false);
+    _nativeHeadQueue.clear();
+    _nativeHeadScheduled.clear();
+    _nativeHeadActive.clear();
+    for (final id in activeIds) {
+      unawaited(Media3CacheService.cancelPreload(id));
+    }
+  }
+
+  /// Stop full-video background caching when leaving or switching away from a video.
+  Future<void> stopActiveNativePreload(String? videoId) async {
+    if (!Platform.isAndroid) return;
+    if (videoId == null) return;
     await Media3CacheService.cancelPreload(videoId);
   }
 
@@ -320,40 +318,22 @@ class PreloadService {
     final mediaHost = Uri.tryParse(url)?.host ?? '';
     final isPornHub =
         pageHost.endsWith('.pornhub.com') || mediaHost.endsWith('.phncdn.com');
-    if (isPornHub) {
-      // Start only after the foreground player is initialized. List warming
-      // resolves URLs without competing with the selected video's cache job.
-      if (!full || !playbackStarted) return;
-    }
+    final sourceId = Get.isRegistered<VideoSource>()
+        ? Get.find<VideoSource>().id
+        : '';
+    if (sourceId == 'site91' || isPornHub) return;
+    // For ALL sources, wait until the foreground player advances its first frame
+    // before launching the multi-thread full-video downloader, so startup bandwidth
+    // and SimpleCache locks are never contended during cold start.
+    if (full && !playbackStarted) return;
     if (!_ownedByActiveSource(item)) return;
     if (url.isEmpty || url.startsWith('/') || url.startsWith('file://')) return;
 
     final turboEnabled = HlsCacheProxy.instance.isFullSpeedEnabled.value;
-    if (full && !turboEnabled) return;
-    final isFull = turboEnabled && (full || _nativeFullRequestedId == item.id);
-    // Explicitly opened videos always get a full background cache job, even when
-    // speculative list preloading is disabled in settings.
-    if (!isPreloadEnabled && !isFull) return;
+    // 极速模式下播放走本地回环代理，原生 Media3 缓存键不互通，禁止再发原生预缓存抢占 CDN。
+    if (turboEnabled || full || !isPreloadEnabled) return;
     _ensureNativeProgressListener();
-    if (isFull) {
-      if (_nativeFullScheduledId == item.id &&
-          (!isPornHub || _nativeFullScheduledUrl == url)) {
-        return;
-      }
-      _nativeFullScheduledId = item.id;
-      _nativeFullScheduledUrl = url;
-      _nativeFullActive = true;
-      final generation = ++_nativeFullRequestGeneration;
-      // 用户已选定视频：浏览阶段的投机下载此刻是最不值钱的带宽占用，全部让给这一条。
-      _nativeHeadQueue.clear();
-      _nativeHeadScheduled.clear();
-      _nativeHeadActive.clear();
-      unawaited(_startNativeFullPreload(item, url, generation));
-      return;
-    }
-
-    if (_nativeFullScheduledId == item.id) return;
-    if (_nativeFullActive || !_nativeHeadScheduled.add(item.id)) return;
+    if (!_nativeHeadScheduled.add(item.id)) return;
     _nativeHeadQueue.addLast(_NativePreloadRequest(item, url));
     _pumpNativeHeadPreloads();
   }
@@ -363,18 +343,6 @@ class PreloadService {
       update,
     ) {
       var shouldPump = false;
-      if (update.taskId == _nativeFullScheduledId) {
-        if (update.hasError) {
-          // Permit a later open/tap to retry a failed whole-video download.
-          _nativeFullScheduledId = null;
-          _nativeFullActive = false;
-          shouldPump = true;
-        } else if (update.finished) {
-          _nativeFullActive = false;
-          shouldPump = true;
-        }
-      }
-
       final request = _nativeHeadActive[update.taskId];
       if (request != null && (update.finished || update.hasError)) {
         _nativeHeadActive.remove(update.taskId);
@@ -394,7 +362,6 @@ class PreloadService {
   }
 
   void _pumpNativeHeadPreloads() {
-    if (_nativeFullActive) return;
     while (_nativeHeadActive.length < _maxConcurrentNativeHeadPreloads &&
         _nativeHeadQueue.isNotEmpty) {
       final request = _nativeHeadQueue.removeFirst();
@@ -427,24 +394,6 @@ class PreloadService {
     _pumpNativeHeadPreloads();
   }
 
-  Future<void> _startNativeFullPreload(
-    VideoItem item,
-    String url,
-    int generation,
-  ) async {
-    await Media3CacheService.cancelAllPreloads();
-    if (generation != _nativeFullRequestGeneration ||
-        _nativeFullScheduledId != item.id) {
-      return;
-    }
-    final accepted = await _startNativePreload(item, url, full: true);
-    if (!accepted && generation == _nativeFullRequestGeneration) {
-      _nativeFullScheduledId = null;
-      _nativeFullActive = false;
-      _pumpNativeHeadPreloads();
-    }
-  }
-
   Future<bool> _startNativePreload(
     VideoItem item,
     String url, {
@@ -470,15 +419,14 @@ class PreloadService {
       reqHeaders['Cookie'] = 'age_verified=1; platform=pc';
     }
 
-    final segmentCount = preloadSegmentCount.value.clamp(1, 10).toInt();
     final accepted = await Media3CacheService.preload(
       taskId: item.id,
       url: url,
       isHls: !isMp4,
       headers: reqHeaders,
       userAgent: _nativePreloadUserAgent,
-      durationUs: full ? 0 : segmentCount * _nativeSecondsPerSegment * 1000000,
-      lengthBytes: full ? 0 : HanimeMp4RangeProxy.chunkSize * segmentCount,
+      durationUs: 1,
+      lengthBytes: HanimeMp4RangeProxy.chunkSize,
     );
     AppLogger.i(
       'Preload',
@@ -564,14 +512,6 @@ class PreloadService {
     await HlsCacheProxy.instance.setFullSpeedEnabled(enabled);
     if (enabled || !Platform.isAndroid) return;
 
-    final fullTaskId = _nativeFullScheduledId;
-    _nativeFullRequestGeneration++;
-    _nativeFullRequestedId = null;
-    _nativeFullScheduledId = null;
-    _nativeFullActive = false;
-    if (fullTaskId != null) {
-      await Media3CacheService.cancelPreload(fullTaskId);
-    }
     _pumpNativeHeadPreloads();
   }
 
@@ -672,6 +612,10 @@ class PreloadService {
   /// Batch-preload the user's selected number of items, resolving their stream
   /// URLs through a bounded background pool before filling the platform cache.
   void preloadList(List<VideoItem> items, {bool isNewPage = true}) {
+    if (Get.isRegistered<VideoSource>()) {
+      final id = Get.find<VideoSource>().id;
+      if (id == 'site91' || id == 'pornhub') return;
+    }
     final count = preloadCount.value;
     if (count == 0 || items.isEmpty) return;
 
@@ -750,6 +694,10 @@ class PreloadService {
 
   /// Stage 1：受并发数限制的流地址预嗅探池。
   void preResolveStreamUrls(List<VideoItem> items, {bool isNewPage = true}) {
+    if (Get.isRegistered<VideoSource>()) {
+      final id = Get.find<VideoSource>().id;
+      if (id == 'site91' || id == 'pornhub') return;
+    }
     if (!isPreloadEnabled) return;
     final topItems = items.take(8).toList(growable: false);
     if (topItems.isEmpty) return;
@@ -861,15 +809,9 @@ class PreloadService {
   /// 卡片触摸按下时即刻预热（将该视频插入嗅探与切片队列绝对最高优先级）
   void touchDown(VideoItem item) {
     if (!_ownedByActiveSource(item)) return;
-    // 用户已经明确点开这一条：标记为「全量预取」，并在地址已知时立刻开工。
-    // 地址未知的情况由 Stage 1 解析完成后的 scheduleNativePreload 接续。
-    if (HlsCacheProxy.instance.isFullSpeedEnabled.value) {
-      markNativeFullRequested(item);
-      final knownUrl = getCachedHlsUrl(item);
-      if (knownUrl != null && knownUrl.isNotEmpty) {
-        scheduleNativePreload(item, knownUrl, full: true);
-      }
-    }
+    // 用户已明确点开这一条：立刻清退列表投机预加载，把全部带宽让给首帧起播。
+    // 全量缓存会在首帧推进后再启动，避免抢占冷启动连接与缓存锁。
+    cancelSpeculativeNativePreloads();
     if (_isHanime1Item(item)) {
       // Hanime1 uses progressive MP4. Its stream URL is resolved in Stage 1;
       // the native player is silently pre-opened for only the first visible
@@ -885,6 +827,12 @@ class PreloadService {
         _pumpResolvers();
       }
       return;
+    }
+    // Android 上也要对所有源优先插队解析流地址（Stage 1），消除按下到进播放页的空窗期。
+    if (getCachedHlsUrl(item) == null && !_resolvingIds.contains(item.id)) {
+      _resolveQueue.removeWhere((x) => x.id == item.id);
+      _resolveQueue.addFirst(item);
+      _pumpResolvers();
     }
     if (!isPreloadEnabled) return;
     // Android's Media3 cache is filled by the actual pre-open/player request.
@@ -1292,10 +1240,6 @@ class PreloadService {
     _nativeHeadQueue.clear();
     _nativeHeadScheduled.clear();
     _nativeHeadActive.clear();
-    _nativeFullRequestedId = null;
-    _nativeFullScheduledId = null;
-    _nativeFullActive = false;
-    _nativeFullRequestGeneration++;
     await _refreshDisplayedCacheSize(localBytes: 0);
     AppLogger.i('Preload', '预加载缓存已彻底清空');
   }

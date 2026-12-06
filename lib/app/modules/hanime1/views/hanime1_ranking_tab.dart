@@ -21,7 +21,8 @@ import '../widgets/hanime1_card.dart';
 import '../widgets/hanime1_pagination.dart';
 
 class Hanime1RankingTab extends StatefulWidget {
-  const Hanime1RankingTab({super.key});
+  const Hanime1RankingTab({super.key, this.hideTabBar = false});
+  final bool hideTabBar;
 
   @override
   State<Hanime1RankingTab> createState() => _Hanime1RankingTabState();
@@ -35,8 +36,7 @@ class _Hanime1RankingTabState extends State<Hanime1RankingTab> {
 
     return Column(
       children: [
-        // 顶部排行榜标签切换栏
-        Obx(() {
+        if (!widget.hideTabBar) Obx(() {
           final currentIdx = ctrl.currentRankTabIndex.value;
           return Container(
             height: 44,
@@ -87,9 +87,8 @@ class _Hanime1RankingTabState extends State<Hanime1RankingTab> {
           );
         }),
 
-        const Divider(height: 1, thickness: 0.6),
+        if (!widget.hideTabBar) const Divider(height: 1, thickness: 0.6),
 
-        // 视频内容网格列表
         Expanded(
           child: Obx(() {
             if (ctrl.rankingVideos.isEmpty) {

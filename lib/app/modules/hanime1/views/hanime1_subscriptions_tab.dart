@@ -28,7 +28,8 @@ import '../widgets/hanime1_card.dart';
 import '../widgets/hanime1_pagination.dart';
 
 class Hanime1SubscriptionsTab extends StatefulWidget {
-  const Hanime1SubscriptionsTab({super.key});
+  const Hanime1SubscriptionsTab({super.key, this.hideCreatorsBar = false});
+  final bool hideCreatorsBar;
 
   @override
   State<Hanime1SubscriptionsTab> createState() =>
@@ -51,15 +52,13 @@ class _Hanime1SubscriptionsTabState extends State<Hanime1SubscriptionsTab> {
               : _buildLoginPrompt(context, ctrl),
         ),
 
-        // 1. 创作者圆形头像横滑列表（还原截图 2：全部、NT00 等）
-        _buildCreatorsBar(context, ctrl),
+        if (!widget.hideCreatorsBar) _buildCreatorsBar(context, ctrl),
 
         // 2. 筛选下拉胶囊条（还原截图 2：全部类型 ∨、标签 ∨、排序方式 ∨、发布日期 ∨）
         _buildFilterBar(context),
 
         const SizedBox(height: 6),
 
-        // 3. 订阅视频网格列表
         Expanded(
           child: Obx(() {
             final isLoggedIn = auth.isLoggedIn.value;
@@ -273,25 +272,10 @@ class _Hanime1SubscriptionsTabState extends State<Hanime1SubscriptionsTab> {
                               ),
                             )
                           : (c.avatarUrl != null && c.avatarUrl!.isNotEmpty)
-                          ? CachedNetworkImage(
-                              imageUrl: c.avatarUrl!,
-                              fit: BoxFit.cover,
-                              // 头像容器只有 50dp，3x 屏 150px，限制解码避免拉原图
-                              memCacheWidth: 150,
-                              httpHeaders: const {
+                          ? CachedNetworkImage(key: ValueKey(c.avatarUrl!), imageUrl: c.avatarUrl!, fit: BoxFit.cover, // 头像容器只有 50dp，3x 屏 150px，限制解码避免拉原图
+                              memCacheWidth: 150, httpHeaders: const {
                                 'Referer': 'https://hanime1.me/',
-                              },
-                              errorWidget: (context, url, error) => Container(
-                                color: context.cSurfaceAlt,
-                                alignment: Alignment.center,
-                                child: Text(
-                                  c.name.substring(
-                                    0,
-                                    c.name.length > 2 ? 2 : c.name.length,
-                                  ),
-                                ),
-                              ),
-                            )
+                              }, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black))
                           : Container(
                               color: context.cSurfaceAlt,
                               alignment: Alignment.center,

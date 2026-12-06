@@ -126,12 +126,13 @@ class Hanime1AuthService extends GetxService {
     if (previous != cookieHeader) unawaited(_saveSession());
   }
 
-  /// Only retire the account whose request was redirected to the login page.
+  /// Avoid silently wiping saved credentials on transient Cloudflare/302 redirects.
+  /// Users only lose credentials when explicitly tapping logout.
   Future<void> rejectSession(String requestCookie) async {
     if (isLoggedIn.value &&
         requestCookie.isNotEmpty &&
         requestCookie == cookieHeader) {
-      await logout();
+      AppLogger.w('Hanime1Auth', '检测到会话校验重定向，保留本地凭据不自动登出');
     }
   }
 
@@ -348,8 +349,8 @@ class Hanime1AuthService extends GetxService {
         );
         if (version != _sessionVersion) return userId.value;
         if (page.path == '/login' || page.path == '/login/') {
-          await logout();
-          return '';
+          AppLogger.w('Hanime1Auth', 'WebView 会话检查跳回登录页，保留本地凭据不自动登出');
+          return userId.value;
         }
         final uid = _extractAccountUid(page.html);
         if (uid.isNotEmpty) {
@@ -419,9 +420,10 @@ class Hanime1AuthService extends GetxService {
     final savedEmail = prefs.getString(_prefEmailKey) ?? '';
     final candidate = _parseCookieHeader(prefs.getString(_prefCookieKey) ?? '');
     final hasUid = RegExp(r'^\d+$').hasMatch(savedUid);
-    if (hasUid && (prefs.getBool(_prefBrowserSessionKey) ?? false)) {
+    final isBrowserSession = prefs.getBool(_prefBrowserSessionKey) ?? false;
+    if (isBrowserSession && (hasUid || (prefs.getBool(_prefLoggedInKey) ?? false))) {
       _acceptSession(
-        {},
+        candidate,
         uid: savedUid,
         email: savedEmail,
         displayName: prefs.getString(_prefUsernameKey) ?? '',
@@ -435,7 +437,7 @@ class Hanime1AuthService extends GetxService {
         _hasRememberCookie(candidate);
 
     if (!_hasSessionCookie(candidate) || !hasProof) {
-      if (prefs.containsKey(_prefCookieKey)) await logout();
+      // 不在冷启动阶段主动清空已保存的 Cookie，避免因临时状态丢失登录。
       return;
     }
 
@@ -506,7 +508,9 @@ class Hanime1AuthService extends GetxService {
       final result = await _probeSession(candidate);
       if (version != _sessionVersion) return false;
       if (result.uid.isEmpty) {
-        if (restoring && result.expired) await logout();
+        if (restoring && result.expired) {
+          AppLogger.w('Hanime1Auth', '启动恢复探测返回过期，保留本地凭据不自动登出');
+        }
         return false;
       }
       _acceptSession(candidate, uid: result.uid, email: email);

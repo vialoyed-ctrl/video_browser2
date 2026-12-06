@@ -305,31 +305,9 @@ class _Hanime1HeroCardState extends State<Hanime1HeroCard> {
     if (widget.hero.coverUrl.isEmpty) {
       return ColoredBox(color: context.cImagePlaceholder);
     }
-    return CachedNetworkImage(
-      imageUrl: widget.hero.coverUrl,
-      // 容器比例已按封面真实比例设置，因此 cover 不会再裁掉任何内容；
+    return CachedNetworkImage(key: ValueKey(widget.hero.coverUrl), imageUrl: widget.hero.coverUrl, // 容器比例已按封面真实比例设置，因此 cover 不会再裁掉任何内容；
       // 只有触发长图上限保护时才会传 contain 留边。
-      fit: fit,
-      // 限制解码尺寸：hero 全宽约 332dp，3x 屏约 996px，取 720 兼顾清晰度与内存。
-      memCacheWidth: 720,
-      httpHeaders: _imageHeaders,
-      placeholder: (context, url) => ColoredBox(
-        color: context.cImagePlaceholder,
-        child: Center(
-          child: SizedBox(
-            width: 24,
-            height: 24,
-            child: CircularProgressIndicator(
-              strokeWidth: 2,
-              color: context.cTextFaint,
-            ),
-          ),
-        ),
-      ),
-      errorWidget: (context, url, error) => ColoredBox(
-        color: context.cImagePlaceholder,
-        child: Icon(Icons.broken_image, color: context.cTextFaint, size: 40),
-      ),
-    );
+      fit: fit, // 限制解码尺寸：hero 全宽约 332dp，3x 屏约 996px，取 720 兼顾清晰度与内存。
+      memCacheWidth: 720, httpHeaders: _imageHeaders, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black));
   }
 }

@@ -10,7 +10,6 @@ import '../../../data/models/video_item.dart';
 import '../../../data/sources/pornhub_source.dart';
 import '../../../data/sources/video_source.dart';
 import '../../../widgets/app_toast.dart';
-import '../pornhub_controller.dart';
 import '../pornhub_playlist_controller.dart';
 import '../widgets/pornhub_video_grid.dart';
 
@@ -25,6 +24,7 @@ class PornHubPlaylistPage extends StatefulWidget {
 class _PornHubPlaylistPageState extends State<PornHubPlaylistPage> {
   late final PornHubPlaylistController _controller;
   bool _busy = false;
+  bool _favouriteKnown = false;
   List<VideoItem> _resultSnapshot = const [];
   int? _resultPage, _resultGeneration;
   Widget? _cachedResults;
@@ -34,7 +34,6 @@ class _PornHubPlaylistPageState extends State<PornHubPlaylistPage> {
   bool get _hasMore => _controller.hasMore;
   bool get _favourite => _controller.favourite;
   int get _page => _controller.nextPage;
-  int get _request => _controller.requestRevision;
   String? get _error => _controller.error;
   void _onChanged() {
     if (!mounted) return;
@@ -61,6 +60,7 @@ class _PornHubPlaylistPageState extends State<PornHubPlaylistPage> {
         (_) {
           if (!mounted) return;
           _busy = false;
+          _favouriteKnown = false;
           _controller.resetAccount();
           if (auth.isLoggedIn.value) _load(reset: true);
         },
@@ -82,25 +82,39 @@ class _PornHubPlaylistPageState extends State<PornHubPlaylistPage> {
 
   Future<void> _toggleFavourite() async {
     if (_busy || _detail == null) return;
-    final request = _request;
+    if (!_source.isLoggedIn) {
+      AppToast.show('请先登录 PornHub');
+      return;
+    }
+    final stamp = _source.accountStamp;
+    final request = _controller.requestRevision;
     setState(() => _busy = true);
     try {
+      final account = await _source.fetchPersonalPlaylistDetails(
+        widget.id,
+        forceRefresh: true,
+      );
+      if (!mounted || request != _controller.requestRevision ||
+          stamp != _source.accountStamp) return;
       final result = await _source.setPlaylistFavourite(
         widget.id,
-        remove: _favourite,
+        remove: account.isFavourite,
       );
-      if (!mounted || request != _request) return;
+      if (!mounted || request != _controller.requestRevision ||
+          stamp != _source.accountStamp) return;
       if (result.ok) {
-        _controller.toggleFavourite();
-        if (Get.isRegistered<PornHubController>()) {
-          await PornHubController.to.loadMyPlaylists();
+        _favouriteKnown = true;
+        if (_controller.favourite != !account.isFavourite) {
+          _controller.toggleFavourite();
         }
       }
       AppToast.show(result.message);
     } catch (_) {
-      if (mounted && request == _request) AppToast.show('收藏失败，请重试');
+      if (mounted) AppToast.show('收藏片单失败，请重试');
     } finally {
-      if (mounted && request == _request) setState(() => _busy = false);
+      if (mounted && request == _controller.requestRevision) {
+        setState(() => _busy = false);
+      }
     }
   }
 
@@ -168,6 +182,8 @@ class _PornHubPlaylistPageState extends State<PornHubPlaylistPage> {
                 label: Text(
                   _busy
                       ? '保存中…'
+                      : !_favouriteKnown
+                      ? '收藏管理'
                       : _favourite
                       ? '已收藏'
                       : '收藏片单',

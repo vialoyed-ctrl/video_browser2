@@ -29,6 +29,7 @@ class HlsCacheProxy {
   static final HlsCacheProxy instance = HlsCacheProxy._();
 
   HttpServer? _server;
+  bool _pornhubInterceptorAdded = false;
   int get port => _server?.port ?? 0;
 
   final Dio _dio = Dio(
@@ -93,6 +94,22 @@ class HlsCacheProxy {
 
   /// 初始化本地代理服务器
   Future<void> init() async {
+    if (!_pornhubInterceptorAdded) {
+      _pornhubInterceptorAdded = true;
+      _dio.interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (options, handler) {
+            final host = options.uri.host.toLowerCase();
+            if (host.contains('phncdn') || host.contains('pornhub')) {
+              options.headers['Referer'] = 'https://cn.pornhub.com/';
+              options.headers['Accept-Language'] = 'zh-CN,zh;q=0.9,en;q=0.8';
+              options.headers['Cookie'] ??= 'age_verified=1; platform=pc';
+            }
+            handler.next(options);
+          },
+        ),
+      );
+    }
     if (_server != null) return;
 
     try {
@@ -548,7 +565,8 @@ class HlsCacheProxy {
     // 4 个并发 Worker 协程循环消费。
     // 刻意不用更高并发：留出带宽给解码器请求与页面导航，移动网络下
     // 提高并发反而会因带宽竞争拖慢起播。历史注释写「6」与实现不符，已更正。
-    const int workerCount = 4;
+    // 6 线程并发切片冲刺，突破海外 CDN 单连接限速。
+    const int workerCount = 6;
     for (int w = 0; w < workerCount; w++) {
       unawaited(_workerLoop(videoId, playlist, targetDir, referer, token));
     }

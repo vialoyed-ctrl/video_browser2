@@ -168,7 +168,7 @@ class _CategoryVideosPageState extends State<_CategoryVideosPage> {
     } catch (e) {
       if (!mounted || request != _request) return;
       setState(() {
-        _error = '获取失败: $e';
+        _error = e is PornHubRequestException ? e.message : '获取失败: $e';
         _loading = false;
       });
     }
@@ -371,17 +371,9 @@ class _StarsPaneState extends State<_StarsPane> {
                           Icons.person_outline_rounded,
                           color: theme.colorScheme.onSurfaceVariant,
                         )
-                      : CachedNetworkImage(
-                          imageUrl: star.avatarUrl!,
-                          httpHeaders: const <String, String>{
+                      : CachedNetworkImage(key: ValueKey(star.avatarUrl!), imageUrl: star.avatarUrl!, memCacheWidth: 240, httpHeaders: const <String, String>{
                             'Referer': 'https://cn.pornhub.com/',
-                          },
-                          fit: BoxFit.cover,
-                          errorWidget: (_, _, _) => Icon(
-                            Icons.person_outline_rounded,
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
-                        ),
+                          }, fit: BoxFit.cover, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black)),
                 ),
                 Padding(
                   padding: const EdgeInsets.symmetric(
@@ -440,7 +432,7 @@ class _CollectionPageState extends State<_CollectionPage> {
     });
     try {
       final page = await widget.fetcher(targetPage);
-      if (page.summary == PornHubSource.requestFailureMessage) {
+      if (PornHubSource.isRequestFailure(page.summary)) {
         throw StateError(PornHubSource.requestFailureMessage);
       }
       if (!mounted || request != _request) return;
@@ -454,7 +446,7 @@ class _CollectionPageState extends State<_CollectionPage> {
     } catch (e) {
       if (!mounted || request != _request) return;
       setState(() {
-        _error = '获取失败: $e';
+        _error = e is PornHubRequestException ? e.message : '获取失败: $e';
         _loading = false;
       });
     }

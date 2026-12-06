@@ -19,6 +19,7 @@ import '../../routes/app_navigator.dart';
 import '../../services/hls_cache_proxy.dart';
 import '../../services/app_update_service.dart';
 import '../../services/preload_service.dart';
+import '../../services/smart_preload_service.dart';
 import '../../services/task_repository.dart';
 import '../../services/user_service.dart';
 import '../../widgets/bili_video_card.dart';
@@ -348,16 +349,10 @@ class MineView extends StatelessWidget {
               child: AspectRatio(
                 aspectRatio: 16 / 10,
                 child: coverUrl != null && coverUrl.isNotEmpty
-                    ? CachedNetworkImage(
-                        imageUrl: coverUrl,
-                        memCacheWidth: 400,
-                        fit: BoxFit.cover,
-                        httpHeaders: const {
+                    ? CachedNetworkImage(key: ValueKey(coverUrl), imageUrl: coverUrl, memCacheWidth: 400, fit: BoxFit.cover, httpHeaders: const {
                           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                           'Referer': 'https://91porny.com/',
-                        },
-                        errorWidget: (_, _, _) => _defaultCover(theme),
-                      )
+                        }, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black))
                     : _defaultCover(theme),
               ),
             ),
@@ -614,6 +609,37 @@ class MineView extends StatelessWidget {
                       ),
                       onChanged: (val) {
                         unawaited(preloadSvc.setFullSpeedEnabled(val));
+                      },
+                    );
+                  }),
+                ),
+                const SizedBox(height: 12),
+                Container(
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.surfaceContainerHighest
+                        .withValues(alpha: 0.45),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Obx(() {
+                    final smartSvc = SmartPreloadService.instance;
+                    return SwitchListTile(
+                      value: smartSvc.enabled.value,
+                      title: const Text(
+                        '智能预加载（页面 / 视频界面 / 视频首段）',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      subtitle: const Padding(
+                        padding: EdgeInsets.only(top: 2),
+                        child: Text(
+                          '空闲时自动预热邻近页面、首屏视频详情与下一集界面；滚动和起播时自动让路不抢带宽',
+                          style: TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                      onChanged: (val) {
+                        unawaited(smartSvc.setEnabled(val));
                       },
                     );
                   }),

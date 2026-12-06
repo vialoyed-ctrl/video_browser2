@@ -8,14 +8,17 @@ import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/app_logger.dart';
+import '../data/models/video_item.dart';
 import '../data/sources/hanime1_source.dart';
 import '../data/sources/pornhub_source.dart';
 import '../data/sources/site91_source.dart';
 import '../data/sources/site91md_source.dart';
 import '../data/sources/taiav_source.dart';
 import '../data/sources/video_source.dart';
+import '../data/sources/watch_history.dart';
 import '../modules/feed/feed_controller.dart';
 import '../modules/hanime1/hanime1_controller.dart';
 import '../modules/home/home_controller.dart';
@@ -23,7 +26,10 @@ import '../modules/pornhub/pornhub_controller.dart';
 import '../modules/root/root_controller.dart';
 import '../modules/taiav/taiav_controller.dart';
 import 'hanime1_auth_service.dart';
-import 'pornhub_auth_service.dart';
+import 'hanime_mp4_range_proxy.dart';
+import 'hls_cache_proxy.dart';
+import 'player_service.dart';
+import 'preload_service.dart';
 import 'user_service.dart';
 
 enum SmartPreloadPriority { high, background }
@@ -64,6 +70,36 @@ class SmartPreloadService with WidgetsBindingObserver {
   }
 
   static final SmartPreloadService instance = SmartPreloadService();
+  static const String _prefSmartPreloadEnabled = 'prefs_smart_preload_enabled';
+
+  /// 全局总开关：同时控制页面预加载、视频界面预加载与视频首段预加载。
+  final RxBool enabled = true.obs;
+
+
+  Future<void> init() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      enabled.value = prefs.getBool(_prefSmartPreloadEnabled) ?? true;
+    } catch (e) {
+      AppLogger.w('SmartPreload', '读取智能预加载开关失败，默认开启: $e');
+    }
+  }
+
+  Future<void> setEnabled(bool value) async {
+    enabled.value = value;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_prefSmartPreloadEnabled, value);
+    } catch (e) {
+      AppLogger.w('SmartPreload', '保存智能预加载开关失败: $e');
+    }
+    if (!value) {
+      _queue.clear();
+      _queuedKeys.clear();
+      } else {
+      _schedulePump();
+    }
+  }
 
   final DateTime Function() _now;
   final Duration coldStartDelay;
@@ -104,11 +140,19 @@ class SmartPreloadService with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    setPaused(state != AppLifecycleState.resumed, 'lifecycle');
+    final isBg = state != AppLifecycleState.resumed;
+    setPaused(isBg, 'lifecycle');
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      HlsCacheProxy.instance.stopCurrentAcceleration();
+      HanimeMp4RangeProxy.instance.setPrefetchEnabled(false);
+      PlayerService.instance.clearPreplay();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+    }
   }
 
   /// 冷启动首帧稳定后触发：预加载当前邻近页面（P1）及所有模块主界面（P2）。
   void scheduleColdStart(AppPlatform activePlatform, int activeTab) {
+    if (!enabled.value) return;
     if (_coldStartScheduled) return;
     _coldStartScheduled = true;
     _coldStartTimer?.cancel();
@@ -121,6 +165,7 @@ class SmartPreloadService with WidgetsBindingObserver {
   /// 当前模块或底部导航变化时更新邻近预加载队列，取消未开始的旧 P1 任务。
   void onContextChanged(AppPlatform platform, int tabIndex) {
     final epoch = ++_contextEpoch;
+    if (!enabled.value) return;
     _queue.removeWhere((task) {
       final remove = task.priority == SmartPreloadPriority.high;
       if (remove) _queuedKeys.remove(task.key);
@@ -173,6 +218,8 @@ class SmartPreloadService with WidgetsBindingObserver {
 
   @visibleForTesting
   void enqueue(SmartPreloadTask task) {
+    if (!enabled.value) return;
+    if (task.hostKey == 'site91' || task.hostKey == 'pornhub') return;
     if (_inFlightKeys.contains(task.key) || _queuedKeys.contains(task.key)) {
       return;
     }
@@ -357,11 +404,8 @@ class SmartPreloadService with WidgetsBindingObserver {
             ),
           );
         }
-        // 安全硬约束：后台预加载绝不触发隐藏 WebView（Hanime1WebSession）
         final auth = Hanime1AuthService.maybeTo;
-        if (auth != null &&
-            auth.isLoggedIn.value &&
-            !auth.usesBrowserSession) {
+        if (auth != null && auth.isLoggedIn.value) {
           if (activeTab != 2 &&
               ctrl.subData.value == null &&
               !ctrl.isLoadingSub.value) {
@@ -374,6 +418,23 @@ class SmartPreloadService with WidgetsBindingObserver {
                 run: () async {
                   if (ctrl.isClosed || ctrl.subData.value != null) return;
                   await ctrl.loadSubscriptions();
+                },
+              ),
+            );
+          }
+          if (activeTab != 3 &&
+              ctrl.userProfile.value == null &&
+              !ctrl.isLoadingProfile.value) {
+            enqueue(
+              SmartPreloadTask(
+                key: 'hanime1:tab:3',
+                hostKey: 'hanime1',
+                priority: SmartPreloadPriority.background,
+                epoch: epoch,
+                ttl: const Duration(minutes: 5),
+                run: () async {
+                  if (ctrl.isClosed || ctrl.userProfile.value != null) return;
+                  await ctrl.loadUserProfile();
                 },
               ),
             );
@@ -420,29 +481,6 @@ class SmartPreloadService with WidgetsBindingObserver {
                   return;
                 }
                 await ctrl.loadList(hotPath);
-              },
-            ),
-          );
-        }
-        if (Get.isRegistered<PornHubAuthService>() &&
-            Get.find<PornHubAuthService>().isLoggedIn.value &&
-            activeTab != 2 &&
-            ctrl.subscriptions.isEmpty &&
-            ctrl.feedVideos.isEmpty &&
-            !ctrl.isLoadingSubscriptions.value) {
-          enqueue(
-            SmartPreloadTask(
-              key: 'pornhub:tab:2',
-              hostKey: 'pornhub',
-              priority: SmartPreloadPriority.background,
-              epoch: epoch,
-              run: () async {
-                if (ctrl.isClosed ||
-                    ctrl.subscriptions.isNotEmpty ||
-                    ctrl.feedVideos.isNotEmpty) {
-                  return;
-                }
-                await ctrl.loadSubscriptions();
               },
             ),
           );
@@ -700,6 +738,60 @@ class SmartPreloadService with WidgetsBindingObserver {
         _schedulePump();
       }
     }());
+  }
+
+  static String _hostKeyFor(AppPlatform platform) => switch (platform) {
+    AppPlatform.site91 => 'site91',
+    AppPlatform.site91md => 'site91md',
+    AppPlatform.hanime1 => 'hanime1',
+    AppPlatform.pornHub => 'pornhub',
+    AppPlatform.taiav => 'taiav',
+  };
+
+  /// 第二层 + 第三层：空闲时预加载当前列表首屏前 N 条视频的详情界面与流地址，
+  /// 并为支持原生首段缓存的源顺手预取首段视频数据。
+  void preloadVideoScreens(
+    AppPlatform platform,
+    List<VideoItem> items, {
+    int maxCount = 3,
+  }) {
+    if (!enabled.value || items.isEmpty) return;
+    if (platform == AppPlatform.site91 || platform == AppPlatform.pornHub) return;
+    if (Get.isRegistered<RootController>() &&
+        RootController.to.platform.value != platform) {
+      return;
+    }
+    final hostKey = _hostKeyFor(platform);
+    final source = SourceRegistry.byId(hostKey);
+    if (source == null) return;
+    final epoch = _contextEpoch;
+    final targets = items.take(maxCount).toList(growable: false);
+    for (final item in targets) {
+      final targetUrl = item.detailUrl ?? item.id;
+      if (targetUrl.isEmpty) continue;
+      if (PreloadService.instance.getCachedHlsUrl(item) != null) continue;
+      enqueue(
+        SmartPreloadTask(
+          key: '$hostKey:detail:${item.id}',
+          hostKey: hostKey,
+          priority: SmartPreloadPriority.background,
+          epoch: epoch,
+          ttl: const Duration(minutes: 4),
+          run: () async {
+            final detail = await source.fetchDetailAnonymously(targetUrl);
+            if (detail != null && detail.video.hlsUrl.isNotEmpty) {
+              if (platform != AppPlatform.pornHub) {
+                PreloadService.instance.scheduleNativePreload(
+                  item,
+                  detail.video.hlsUrl,
+                  full: false,
+                );
+              }
+            }
+          },
+        ),
+      );
+    }
   }
 
   @visibleForTesting

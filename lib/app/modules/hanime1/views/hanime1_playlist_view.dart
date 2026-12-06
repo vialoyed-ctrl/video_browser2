@@ -238,14 +238,7 @@ class _Hanime1PlaylistViewState extends State<Hanime1PlaylistView> {
             fit: StackFit.expand,
             children: <Widget>[
               if (cover.isNotEmpty)
-                CachedNetworkImage(
-                  imageUrl: cover,
-                  fit: BoxFit.cover,
-                  memCacheWidth: 800,
-                  httpHeaders: const {'Referer': 'https://hanime1.me/'},
-                  errorWidget: (_, _, _) =>
-                      ColoredBox(color: context.cImagePlaceholder),
-                )
+                CachedNetworkImage(key: ValueKey(cover), imageUrl: cover, fit: BoxFit.cover, memCacheWidth: 800, httpHeaders: const {'Referer': 'https://hanime1.me/'}, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black))
               else
                 ColoredBox(color: context.cImagePlaceholder),
               const DecoratedBox(
@@ -361,14 +354,7 @@ class _PlaylistVideoTile extends StatelessWidget {
                     fit: StackFit.expand,
                     children: <Widget>[
                       if ((video.thumbnailUrl ?? '').isNotEmpty)
-                        CachedNetworkImage(
-                          imageUrl: video.thumbnailUrl!,
-                          fit: BoxFit.cover,
-                          memCacheWidth: 480,
-                          httpHeaders: const {'Referer': 'https://hanime1.me/'},
-                          errorWidget: (_, _, _) =>
-                              ColoredBox(color: context.cImagePlaceholder),
-                        )
+                        CachedNetworkImage(key: ValueKey(video.thumbnailUrl!), imageUrl: video.thumbnailUrl!, fit: BoxFit.cover, memCacheWidth: 480, httpHeaders: const {'Referer': 'https://hanime1.me/'}, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black))
                       else
                         ColoredBox(color: context.cImagePlaceholder),
                       if ((video.durationStr ?? '').isNotEmpty)

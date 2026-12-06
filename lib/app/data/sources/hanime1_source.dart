@@ -389,7 +389,8 @@ class Hanime1Source implements VideoSource {
         AppLogger.w('Hanime1Source', '官网操作失败：页面状态 ${page.statusCode}');
         return null;
       }
-      final form = html_parser.parse(page.data ?? '').querySelector(formId);
+      final pageHtml = page.data ?? '';
+      final form = (await Isolate.run(() => html_parser.parse(pageHtml))).querySelector(formId);
       if (form == null) {
         AppLogger.w('Hanime1Source', '官网操作失败：表单不存在 $formId');
         return null;
@@ -442,7 +443,7 @@ class Hanime1Source implements VideoSource {
       }
       _detailCache.remove(videoId);
       _detailCacheTime.remove(videoId);
-      return html_parser.parse(html);
+      return await Isolate.run(() => html_parser.parse(html));
     } catch (e) {
       AppLogger.w('Hanime1Source', '提交官网操作失败: $e');
       return null;
@@ -682,7 +683,8 @@ class Hanime1Source implements VideoSource {
         );
         return null;
       }
-      final document = html_parser.parse(response.data ?? '');
+      final rawHtml = response.data ?? '';
+      final document = await Isolate.run(() => html_parser.parse(rawHtml));
       final form = document.querySelector('#video-save-form');
       if (form == null) {
         AppLogger.w(
@@ -740,7 +742,8 @@ class Hanime1Source implements VideoSource {
         options: Options(headers: _buildHeaders()),
       );
       if (page.statusCode != 200) return false;
-      final document = html_parser.parse(page.data ?? '');
+      final rawHtml = page.data ?? '';
+      final document = await Isolate.run(() => html_parser.parse(rawHtml));
       final form = document.querySelector('#video-save-form');
       if (form == null) return false;
       final currentOptions = _parseSaveOptions(form);

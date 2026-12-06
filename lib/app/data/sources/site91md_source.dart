@@ -343,9 +343,9 @@ class Site91MdSource implements VideoSource {
   static Dio _createDio() {
     final dio = Dio(
       BaseOptions(
-        connectTimeout: const Duration(seconds: 20),
-        receiveTimeout: const Duration(seconds: 25),
-        sendTimeout: const Duration(seconds: 20),
+        connectTimeout: const Duration(seconds: 10),
+        receiveTimeout: const Duration(seconds: 20),
+        sendTimeout: const Duration(seconds: 10),
         headers: {
           'User-Agent': _ua,
           'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
@@ -1143,6 +1143,31 @@ class Site91MdSource implements VideoSource {
       }
 
       final baseUrl = _baseUrl;
+      // 快速路径：1ms 直接抠出 player_aaaa 流地址立刻起播，整页相关推荐放后台解析
+      final quickPlayer = _parsePlayerInfoStatic(html);
+      if (quickPlayer.info != null) {
+        final quickStream = _resolveStreamUrl(quickPlayer.info!, detailUrl);
+        if (quickStream != null && quickStream.isNotEmpty) {
+          final qTitle = (quickPlayer.info!['vod_data'] is Map) ? (quickPlayer.info!['vod_data']['vod_name']?.toString().trim() ?? '') : '';
+          final quickDetail = VideoDetail(
+            video: VideoItem(id: detailUrl, title: qTitle, author: "91麻豆", hlsUrl: quickStream, detailUrl: detailUrl),
+            variants: <VideoVariant>[VideoVariant(label: "原画 (Auto)", url: quickStream)],
+          );
+          _rememberDetail(detailUrl, quickDetail);
+          unawaited(() async {
+            try {
+              final parsedBg = await Isolate.run(() => _parseDetailPageStatic(html, baseUrl));
+              final fullDetail = VideoDetail(
+                video: VideoItem(id: detailUrl, title: qTitle.isEmpty ? parsedBg.titleFromPage : qTitle, author: "91麻豆", hlsUrl: quickStream, detailUrl: detailUrl),
+                relatedVideos: parsedBg.relatedVideos,
+                variants: <VideoVariant>[VideoVariant(label: "原画 (Auto)", url: quickStream)],
+              );
+              _rememberDetail(detailUrl, fullDetail);
+            } catch (_) {}
+          }());
+          return quickDetail;
+        }
+      }
       final parsed = await Isolate.run(
         () => _parseDetailPageStatic(html, baseUrl),
       );

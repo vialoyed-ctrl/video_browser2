@@ -20,7 +20,8 @@ import '../root/root_controller.dart';
 import 'feed_controller.dart';
 
 class FeedView extends StatelessWidget {
-  const FeedView({super.key});
+  const FeedView({super.key, this.hideAuthorBar = false});
+  final bool hideAuthorBar;
 
   @override
   Widget build(BuildContext context) {
@@ -30,7 +31,7 @@ class FeedView extends StatelessWidget {
     final theme = Theme.of(context);
 
     return Scaffold(
-      appBar: AppBar(
+      appBar: hideAuthorBar ? null : AppBar(
         title: const Text(
           '动态',
           style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
@@ -119,10 +120,8 @@ class FeedView extends StatelessWidget {
         // 2. 有关注 UP 主时的动态流
         return Column(
           children: [
-            // 顶部横向滚动 UP 主筛选栏
-            _buildAuthorFilterBar(context, controller),
+            if (!hideAuthorBar) _buildAuthorFilterBar(context, controller),
 
-            // 主体视频展示区（支持下拉刷新与每页 24 项分页）
             Expanded(
               child: Obx(() {
                 if (controller.isLoading.value &&

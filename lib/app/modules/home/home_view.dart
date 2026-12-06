@@ -2,6 +2,7 @@
 library;
 
 import 'package:flutter/material.dart';
+import '../../shared/widgets/sliding_sub_viewport.dart';
 
 import 'package:get/get.dart';
 
@@ -60,10 +61,34 @@ class HomeView extends StatelessWidget {
             ),
             const Divider(height: 1),
             Expanded(
-              child: HomeFeed(
-                controller: controller,
-                onDownload: _enqueue,
-              ),
+              child: Obx(() {
+                final cats = controller.site91mdCategories;
+                final total = cats.length + 1;
+                final curCat = controller.currentCategory.value;
+                final curIdx =
+                    controller.currentChannel.value == ChannelType.home ||
+                            curCat == null
+                        ? 0
+                        : (cats.indexWhere((c) => c.id == curCat.id) + 1);
+                final safeIdx = curIdx.clamp(0, total - 1);
+                return NestedSwipePageView(
+                  itemCount: total,
+                  currentIndex: safeIdx,
+                  onIndexChanged: (i) {
+                    if (i == 0) {
+                      controller.switchChannel(ChannelType.home);
+                    } else if (i - 1 < cats.length) {
+                      controller.switchChannel(ChannelType.video, cats[i - 1]);
+                    }
+                  },
+                  itemBuilder: (ctx, pageIdx) => pageIdx == safeIdx
+                      ? HomeFeed(
+                          controller: controller,
+                          onDownload: _enqueue,
+                        )
+                      : const Center(child: CircularProgressIndicator()),
+                );
+              }),
             ),
           ],
         );

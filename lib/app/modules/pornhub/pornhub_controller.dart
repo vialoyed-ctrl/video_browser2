@@ -23,6 +23,7 @@ import '../../data/models/pornhub_models.dart';
 import '../../data/models/video_item.dart';
 import '../../data/sources/pornhub_source.dart';
 import '../../data/sources/video_source.dart';
+import '../../services/disk_swr_cache.dart';
 import '../../services/pornhub_auth_service.dart';
 import '../../services/smart_preload_service.dart';
 import '../root/root_controller.dart';
@@ -48,7 +49,99 @@ class PornHubController extends GetxController {
   ];
 
   static String get recommendedPath => '/recommended?o=time';
-  static String get hotPath => '/video?o=ht';
+  static String get hotPath => '/video?o=tr';
+
+  /// 「我的」当前一级板块：0=我的视频, 1=我的片单, 2=收藏片单, 3=历史记录
+  final RxInt mineSectionIndex = 0.obs;
+  final RxnString selectedPublicPlaylistId = RxnString();
+  final RxnString selectedSavedPlaylistId = RxnString();
+  final Map<String, ({List<VideoItem> items, bool hasMore, int nextPage})> _playlistVideosMemCache = {};
+
+  String _mineCachePrefix() {
+    final u = Get.isRegistered<PornHubAuthService>() ? PornHubAuthService.to.username.value.trim() : "";
+    return u.isEmpty ? "ph_mine" : "ph_mine_${u.hashCode}";
+  }
+
+  List<VideoItem> _decodeVideos(dynamic raw) {
+    if (raw is! List) return const [];
+    return raw.whereType<Map>().map((m) => VideoItem.fromJson(Map<String, dynamic>.from(m))).toList();
+  }
+
+  Map<String, dynamic> _encodePlaylist(PornHubPlaylist p) => {
+    'id': p.id, 'title': p.title, 'url': p.url, 'videoCount': p.videoCount, 'coverUrl': p.coverUrl,
+  };
+
+  List<PornHubPlaylist> _decodePlaylists(dynamic raw) {
+    if (raw is! List) return const [];
+    return raw.whereType<Map>().map((m) => PornHubPlaylist(
+      id: (m['id'] ?? '').toString(),
+      title: (m['title'] ?? '').toString(),
+      url: (m['url'] ?? '').toString(),
+      videoCount: (m['videoCount'] as num?)?.toInt() ?? 0,
+      coverUrl: m['coverUrl']?.toString(),
+    )).where((p) => p.id.isNotEmpty).toList();
+  }
+
+
+  void selectMineSlot({
+    required int section,
+    String? playlistId,
+  }) {
+    final sec = section.clamp(0, 3);
+    mineSectionIndex.value = sec;
+    if (!isLoggedIn) return;
+    if (sec == 0) {
+      if (favorites.isEmpty) unawaited(loadFavorites());
+    } else if (sec == 1) {
+      if (publicPlaylists.isEmpty) {
+        unawaited(loadPublicPlaylists().then((_) {
+          if (mineSectionIndex.value == 1 && publicPlaylists.isNotEmpty) {
+            final id = selectedPublicPlaylistId.value;
+            final target = (id != null && publicPlaylists.any((p) => p.id == id)) ? id : publicPlaylists.first.id;
+            selectedPublicPlaylistId.value = target;
+            if (selectedPlaylistId.value != target || playlistVideos.isEmpty) {
+              unawaited(loadPlaylistVideos(target));
+            }
+          }
+        }));
+      }
+      String? target = (playlistId != null && playlistId.isNotEmpty && playlistId != '__empty__') ? playlistId : selectedPublicPlaylistId.value;
+      if ((target == null || !publicPlaylists.any((p) => p.id == target)) && publicPlaylists.isNotEmpty) {
+        target = publicPlaylists.first.id;
+      }
+      if (target != null) {
+        selectedPublicPlaylistId.value = target;
+        if (selectedPlaylistId.value != target || playlistVideos.isEmpty) {
+          unawaited(loadPlaylistVideos(target));
+        }
+      }
+    } else if (sec == 2) {
+      if (myPlaylists.isEmpty) {
+        unawaited(loadMyPlaylists().then((_) {
+          if (mineSectionIndex.value == 2 && myPlaylists.isNotEmpty) {
+            final id = selectedSavedPlaylistId.value;
+            final target = (id != null && myPlaylists.any((p) => p.id == id)) ? id : myPlaylists.first.id;
+            selectedSavedPlaylistId.value = target;
+            if (selectedPlaylistId.value != target || playlistVideos.isEmpty) {
+              unawaited(loadPlaylistVideos(target));
+            }
+          }
+        }));
+      }
+      String? target = (playlistId != null && playlistId.isNotEmpty && playlistId != '__empty__') ? playlistId : selectedSavedPlaylistId.value;
+      if ((target == null || !myPlaylists.any((p) => p.id == target)) && myPlaylists.isNotEmpty) {
+        target = myPlaylists.first.id;
+      }
+      if (target != null) {
+        selectedSavedPlaylistId.value = target;
+        if (selectedPlaylistId.value != target || playlistVideos.isEmpty) {
+          unawaited(loadPlaylistVideos(target));
+        }
+      }
+    } else if (sec == 3) {
+      if (history.isEmpty) unawaited(loadHistory());
+    }
+  }
 
   void switchTab(int index) {
     currentTabIndex.value = index;
@@ -58,12 +151,15 @@ class PornHubController extends GetxController {
       if (resume != null && !resume.isCompleted) {
         resume.complete();
       }
-      if (subscriptions.isEmpty && feedVideos.isEmpty) {
+      if (subscriptions.isEmpty) {
         unawaited(loadSubscriptions());
+      } else if (feedVideos.isEmpty && !isLoadingFeed.value) {
+        unawaited(loadFeed(reset: true));
       }
     } else if (index == 3) {
-      if (favorites.isEmpty) {
-        unawaited(loadFavorites());
+      if (isLoggedIn) {
+        // 按当前所在板块按需加载，避免同时并发 3 个请求触发站点频率限制
+        selectMineSlot(section: mineSectionIndex.value);
       }
     }
   }
@@ -137,7 +233,6 @@ class PornHubController extends GetxController {
     selectedCreator.value = allSubs;
     _feedOwner = allSubs;
     selectedMediaType.value = PornHubMediaType.videos;
-    selectedMineSub.value = PornHubMineSub.videos;
     _subsNextPage = 1;
     _clipsNextPage = 1;
     _playlistNextPage = 1;
@@ -216,7 +311,7 @@ class PornHubController extends GetxController {
       _listStates.putIfAbsent(path, PornHubListState.new);
 
   /// 最热 Tab 当前选中的路径。
-  final RxString hotPathSelected = '/video?o=ht'.obs;
+  final RxString hotPathSelected = '/video?o=tr'.obs;
 
   Future<void> loadList(
     String path, {
@@ -254,7 +349,7 @@ class PornHubController extends GetxController {
             : null,
       );
       if (request != st.request || isClosed) return;
-      if (page.summary == PornHubSource.requestFailureMessage) {
+      if (PornHubSource.isRequestFailure(page.summary)) {
         st.error.value = page.summary;
         st.hasMore.value = true;
         return;
@@ -262,6 +357,14 @@ class PornHubController extends GetxController {
       st.lastLoadWasAppend = !isRefresh;
       if (isRefresh) {
         st.replacementGeneration++;
+      }
+      final prevIds = st.items.map((e) => e.id).toList(growable: false);
+      if (isRefresh && page.items.isNotEmpty && prevIds.isNotEmpty) {
+        await DiskJsonSnapshotCache.precacheThumbnails(
+          page.items.map((e) => e.thumbnailUrl),
+          headers: const <String, String>{'Referer': 'https://cn.pornhub.com/'},
+        );
+        if (request != st.request || isClosed) return;
       }
       if (isRefresh) {
         st.items.assignAll(page.items);
@@ -272,6 +375,23 @@ class PornHubController extends GetxController {
       st.hasMore.value = page.hasMore;
       if (page.items.isEmpty && isRefresh) {
         st.error.value = '未获取到内容，请下拉重试';
+      } else if (isRefresh && page.items.isNotEmpty) {
+        if (prevIds.isNotEmpty) {
+          DiskJsonSnapshotCache.notifyUpdated(
+            DiskJsonSnapshotCache.countAdded(prevIds, page.items.map((e) => e.id)),
+          );
+        }
+        unawaited(
+          DiskJsonSnapshotCache.instance.writeJson('ph_list::$path', <String, dynamic>{
+            'ts': DateTime.now().millisecondsSinceEpoch,
+            'v': page.items.take(36).map(DiskJsonSnapshotCache.encodeCompactVideo).toList(growable: false),
+          }),
+        );
+        SmartPreloadService.instance.preloadVideoScreens(
+          AppPlatform.pornHub,
+          page.items,
+          maxCount: 3,
+        );
       }
     } catch (e) {
       if (request != st.request || isClosed) return;
@@ -371,7 +491,7 @@ class PornHubController extends GetxController {
         page: _searchPage,
       );
       if (request != _searchRequest || isClosed) return;
-      if (page.summary == PornHubSource.requestFailureMessage) {
+      if (PornHubSource.isRequestFailure(page.summary)) {
         _searchPage = _searchPage > 1 ? _searchPage - 1 : 1;
         searchError.value = page.summary;
         hasMoreSearch.value = true;
@@ -466,6 +586,8 @@ class PornHubController extends GetxController {
   /// 累积池：翻页只 append，已有内容不消失（用户明确要求）。
   final List<VideoItem> _feedPool = <VideoItem>[];
   final Set<String> _feedSeen = <String>{};
+  final Map<String, int> _aggregateNextPages = <String, int>{};
+  final Set<String> _aggregateFinished = <String>{};
 
   /// 当前选中项：`ALL` = 全部订阅（官网 `/subscriptions`），
   /// 否则是某个创作者的站内路径。**切换是原地加载，不跳页**（用户明确要求）。
@@ -574,7 +696,7 @@ class PornHubController extends GetxController {
     try {
       final res = await _source.fetchCreatorClips(creator, page: page);
       if (request != _clipsRequest || isClosed) return;
-      if (res.summary == PornHubSource.requestFailureMessage) {
+      if (PornHubSource.isRequestFailure(res.summary)) {
         clipsError.value = res.summary;
         _clipsHasMore = true;
         return;
@@ -677,7 +799,6 @@ class PornHubController extends GetxController {
   final RxnInt playlistTotal = RxnInt();
 
   /// 「收藏」板块下选的是「我的视频」还是「我的片单」。
-  final Rx<PornHubMineSub> selectedMineSub = PornHubMineSub.videos.obs;
 
   /// 我的公开片单 `/users/<name>/playlists/public`（收藏 · 我的片单）。
   final RxList<PornHubPlaylist> publicPlaylists = <PornHubPlaylist>[].obs;
@@ -698,6 +819,9 @@ class PornHubController extends GetxController {
   /// 用户要求：**删掉本地数据缓存，订阅一律在线拉取**。
   /// 这里不再读写任何本地存储；下拉刷新只重置内存状态。
   Future<void> loadSubscriptions({bool refresh = false}) {
+    if (!refresh && subscriptions.isNotEmpty && feedVideos.isNotEmpty) {
+      return Future<void>.value();
+    }
     final pending = _subscriptionsTask;
     if (pending != null) return pending;
     final task = _loadSubscriptions(refresh: refresh);
@@ -714,44 +838,85 @@ class PornHubController extends GetxController {
       return;
     }
     final request = ++_subscriptionsRequest;
-    isLoadingSubscriptions.value = true;
+    final creatorsSnapKey = 'ph_sub_creators::$name';
+    if (!refresh && subscriptions.isEmpty) {
+      final snap = await DiskJsonSnapshotCache.instance.readJson(creatorsSnapKey);
+      if (request != _subscriptionsRequest || isClosed) return;
+      final rawList = snap?['c'];
+      if (rawList is List && rawList.isNotEmpty) {
+        final cachedCreators = rawList
+            .whereType<Map>()
+            .map(
+              (m) => PornHubSubscription(
+                name: (m['n'] ?? '').toString(),
+                path: (m['p'] ?? '').toString(),
+                avatarUrl: m['a']?.toString(),
+                userId: (m['u'] ?? '').toString(),
+              ),
+            )
+            .where((c) => c.path.isNotEmpty)
+            .toList(growable: false);
+        if (cachedCreators.isNotEmpty) {
+          subscriptions.assignAll(cachedCreators);
+          if (selectedCreator.value == allSubs &&
+              feedVideos.isEmpty &&
+              !isLoadingFeed.value) {
+            unawaited(loadFeed(reset: true));
+          }
+          AppLogger.i('PornHub', '⚡ 订阅创作者极简 JSON 快照秒开: ${cachedCreators.length} 位');
+        }
+      }
+    }
+    isLoadingSubscriptions.value = subscriptions.isEmpty;
     subscriptionsError.value = null;
     try {
       final shouldLoadFeed = refresh || feedVideos.isEmpty;
-      final feedFuture = shouldLoadFeed
-          ? loadFeed(reset: true)
-          : Future<void>.value();
-      // 订阅创作者列表：**始终在线拉取**（用户要求删掉本地数据缓存）。
-      final creatorsFuture = _source.fetchSubscribedCreators(name);
-      final list = await creatorsFuture;
-      if (request != _subscriptionsRequest || isClosed) {
-        await feedFuture;
-        return;
-      }
+      final list = await _source.fetchSubscribedCreators(name);
+      if (request != _subscriptionsRequest || isClosed) return;
       if (list.isNotEmpty) {
         subscriptions.assignAll(list);
         subscriptionsError.value = null;
-        // 逐个（串行、限流）取每个创作者的总视频数，回填到 chip 上供核对。
-        unawaited(fetchCreatorCounts());
+        unawaited(
+          DiskJsonSnapshotCache.instance.writeJson(creatorsSnapKey, <String, dynamic>{
+            'ts': DateTime.now().millisecondsSinceEpoch,
+            'c': list
+                .map(
+                  (c) => <String, dynamic>{
+                    'n': c.name,
+                    'p': c.path,
+                    if (c.avatarUrl != null && c.avatarUrl!.isNotEmpty) 'a': c.avatarUrl,
+                    if (c.userId.isNotEmpty) 'u': c.userId,
+                  },
+                )
+                .toList(growable: false),
+          }),
+        );
+        // 不再进页后后台狂爬几十个创作者主页抢带宽；点中某个创作者时由 fetchSelectedCreatorCount 按需获取。
       } else if (subscriptions.isEmpty) {
         // 创作者列表为空时不阻断 /subscriptions 全部订阅视频流，保持非阻断态。
         subscriptionsError.value = null;
       }
       // list 为空但已有旧数据时：保留旧列表，不清空、不报错。
 
-      await feedFuture;
-    } on PornHubRequestException {
+      if (shouldLoadFeed &&
+          !isLoadingFeed.value &&
+          (refresh || feedVideos.isEmpty)) {
+        await loadFeed(reset: true);
+      }
+    } on PornHubRequestException catch (error) {
       if (request == _subscriptionsRequest && !isClosed) {
-        subscriptionsError.value = PornHubSource.requestFailureMessage;
+        subscriptionsError.value = error.message;
         if (refresh && feedVideos.isNotEmpty) {
-          feedError.value = '订阅更新失败，已保留原内容，请重试';
+          feedError.value ??= PornHubSource.isSiteAccessError(error.message)
+              ? error.message
+              : '订阅更新失败，已保留原内容，请重试';
         }
       }
     } catch (e) {
       if (request == _subscriptionsRequest && !isClosed) {
         subscriptionsError.value = '获取订阅失败，请重试';
         if (refresh && feedVideos.isNotEmpty) {
-          feedError.value = '订阅更新失败，已保留原内容，请重试';
+          feedError.value ??= '订阅更新失败，已保留原内容，请重试';
         }
       }
     } finally {
@@ -781,11 +946,6 @@ class PornHubController extends GetxController {
     _creatorSelectionTimer?.cancel();
     _feedRequest++;
     selectedCreator.value = key;
-    _activateFeedOwner(key);
-    isLoadingFeed.value = true;
-    // 用户要求：点开某个订阅默认看「视频」。所以切创作者时一律切回视频，
-    // 并清掉上一个创作者的切片池 —— 切片是按创作者分页的独立列表，
-    // 不清会短暂串到别人的切片上。
     selectedMediaType.value = PornHubMediaType.videos;
     _clipsRequest++;
     _clipPool.clear();
@@ -795,17 +955,26 @@ class PornHubController extends GetxController {
     _clipsNextPage = 1;
     _clipsHasMore = true;
     isLoadingClips.value = false;
-    _creatorSelectionTimer = Timer(const Duration(milliseconds: 160), () {
-      if (!isClosed) {
-        unawaited(fetchSelectedCreatorCount(key));
-        unawaited(loadFeed(reset: true));
-        if (selectedMediaType.value == PornHubMediaType.clips) {
-          unawaited(loadClips(reset: true));
-        }
-      }
-    });
+
+    final snapKey = 'ph_feed_$key';
+    final mem = DiskJsonSnapshotCache.instance.peekMemory(snapKey);
+    if (mem != null && mem['items'] is List && (mem['items'] as List).isNotEmpty) {
+      final cached = (mem['items'] as List)
+          .whereType<Map>()
+          .map((e) => DiskJsonSnapshotCache.decodeCompactVideo(Map<String, dynamic>.from(e)))
+          .toList(growable: false);
+      _feedOwner = key;
+      feedVideos.assignAll(cached);
+      isLoadingFeed.value = false;
+    } else {
+      _activateFeedOwner(key);
+      isLoadingFeed.value = true;
+    }
+    unawaited(fetchSelectedCreatorCount(key));
+    unawaited(loadFeed(reset: true));
   }
 
+  // ignore: unused_element
   void _activateFeedOwner(String key) {
     if (_feedOwner == key) return;
     _feedOwner = key;
@@ -834,8 +1003,11 @@ class PornHubController extends GetxController {
     if (!_feedHasMore && !reset) return;
     final creator = selectedCreator.value;
     final req = ++_feedRequest;
-    isLoadingFeed.value = true;
-    _activateFeedOwner(creator);
+    if (creator == allSubs) {
+      await _loadAllCreatorFeed(request: req, reset: reset);
+      return;
+    }
+    final ownerChanged = _feedOwner != creator;
     feedError.value = null;
     if (reset && creator != allSubs) {
       unawaited(fetchSelectedCreatorCount(creator));
@@ -845,10 +1017,45 @@ class PornHubController extends GetxController {
         : (creator == allSubs
               ? _subsNextPage
               : (_creatorNextPage[creator] ?? 1));
+    final feedSnapKey = 'ph_sub_feed::$userName::$creator';
+    var hydratedFromSnap = false;
+    if (reset && page == 1 && (ownerChanged || feedVideos.isEmpty) && userName.isNotEmpty) {
+      final snap = await DiskJsonSnapshotCache.instance.readJson(feedSnapKey);
+      if (req != _feedRequest || isClosed) return;
+      final rawItems = snap?['v'];
+      if (rawItems is List && rawItems.isNotEmpty) {
+        final cachedItems = rawItems
+            .whereType<Map>()
+            .map((m) => DiskJsonSnapshotCache.decodeCompactVideo(Map<String, dynamic>.from(m)))
+            .where((v) => v.id.isNotEmpty)
+            .toList(growable: false);
+        if (cachedItems.isNotEmpty) {
+          _feedOwner = creator;
+          _subsNextPage = 1;
+          _creatorNextPage[creator] = 1;
+          _feedHasMore = true;
+          _feedPool
+            ..clear()
+            ..addAll(cachedItems);
+          _feedSeen
+            ..clear()
+            ..addAll(cachedItems.map((e) => e.id));
+          feedVideos.assignAll(cachedItems);
+          hydratedFromSnap = true;
+          AppLogger.i('PornHub', '⚡ 订阅视频流极简 JSON 快照秒开 ($creator): ${cachedItems.length} 条');
+        }
+      }
+    }
+    if (!hydratedFromSnap && ownerChanged) {
+      // 没有快照时才更新 owner 标记，但仍保留旧画面直到网络结果返回，避免黑一下。
+      _feedOwner = creator;
+      _subsNextPage = 1;
+      _creatorNextPage[creator] = 1;
+      _feedHasMore = true;
+    }
+    isLoadingFeed.value = feedVideos.isEmpty;
     try {
-      final res = creator == allSubs
-          ? await _source.fetchSubscriptionsFeed(page: page)
-          : await _source.fetchCreatorVideos(creator, page: page);
+      final res = await _source.fetchCreatorVideos(creator, page: page);
       if (req != _feedRequest || isClosed) return;
       if (res.items.isEmpty && res.summary != null) {
         final total = creatorCounts[creator];
@@ -863,6 +1070,14 @@ class PornHubController extends GetxController {
         feedError.value = '刷新未获取到有效内容，已保留原视频，请重试';
         return;
       }
+      final prevFeedIds = reset ? _feedPool.map((e) => e.id).toList(growable: false) : const <String>[];
+      if (reset && res.items.isNotEmpty && prevFeedIds.isNotEmpty) {
+        await DiskJsonSnapshotCache.precacheThumbnails(
+          res.items.map((e) => e.thumbnailUrl),
+          headers: const <String, String>{'Referer': 'https://cn.pornhub.com/'},
+        );
+        if (req != _feedRequest || isClosed) return;
+      }
       // Commit data and pagination together only after a successful response.
       if (reset) {
         _feedPool.clear();
@@ -874,6 +1089,27 @@ class PornHubController extends GetxController {
           _feedPool.add(item);
           appended.add(item);
         }
+      }
+      if (reset && prevFeedIds.isNotEmpty && _feedPool.isNotEmpty) {
+        DiskJsonSnapshotCache.notifyUpdated(
+          DiskJsonSnapshotCache.countAdded(prevFeedIds, _feedPool.map((e) => e.id)),
+        );
+      }
+      if (reset && page == 1 && _feedPool.isNotEmpty && userName.isNotEmpty) {
+        unawaited(
+          DiskJsonSnapshotCache.instance.writeJson(feedSnapKey, <String, dynamic>{
+            'ts': DateTime.now().millisecondsSinceEpoch,
+            'v': _feedPool
+                .take(36)
+                .map(DiskJsonSnapshotCache.encodeCompactVideo)
+                .toList(growable: false),
+          }),
+        );
+        SmartPreloadService.instance.preloadVideoScreens(
+          AppPlatform.pornHub,
+          _feedPool,
+          maxCount: 3,
+        );
       }
       if (creator != allSubs) {
         if (reset) {
@@ -932,6 +1168,109 @@ class PornHubController extends GetxController {
     }
   }
 
+  Future<void> _loadAllCreatorFeed({
+    required int request,
+    required bool reset,
+  }) async {
+    final paths = subscriptions
+        .map((creator) => creator.path.trim())
+        .where((path) => path.isNotEmpty)
+        .toSet()
+        .toList(growable: false);
+    final nextPages = reset ? <String, int>{} : Map<String, int>.of(_aggregateNextPages);
+    final finished = reset ? <String>{} : Set<String>.of(_aggregateFinished);
+    final pathOrder = <String, int>{
+      for (var i = 0; i < paths.length; i++) paths[i]: i,
+    };
+    final remaining = paths.where((path) => !finished.contains(path)).toList()
+      ..sort((left, right) {
+        final byPage = (nextPages[left] ?? 1).compareTo(nextPages[right] ?? 1);
+        return byPage != 0 ? byPage : pathOrder[left]!.compareTo(pathOrder[right]!);
+      });
+    final candidates = remaining.take(4).toList();
+    final collected = <VideoItem>[];
+    var failures = 0;
+    var successes = 0;
+    isLoadingFeed.value = true;
+    feedError.value = null;
+
+    try {
+      for (var offset = 0; offset < candidates.length; offset += 4) {
+        final batch = candidates.skip(offset).take(4);
+        final results = await Future.wait(batch.map((path) async {
+          final pageNumber = nextPages[path] ?? 1;
+          try {
+            final page = await _source.fetchCreatorVideos(path, page: pageNumber);
+            if (page.items.isEmpty && page.summary != null) {
+              return (path: path, page: pageNumber, result: null);
+            }
+            return (path: path, page: pageNumber, result: page);
+          } catch (_) {
+            return (path: path, page: pageNumber, result: null);
+          }
+        }));
+        if (request != _feedRequest || isClosed || selectedCreator.value != allSubs) return;
+        for (final result in results) {
+          final page = result.result;
+          if (page == null) {
+            failures++;
+            continue;
+          }
+          successes++;
+          collected.addAll(page.items);
+          if (page.hasMore && page.items.isNotEmpty) {
+            nextPages[result.path] = result.page + 1;
+          } else {
+            finished.add(result.path);
+          }
+        }
+      }
+
+      if (failures > 0 && successes == 0) {
+        feedError.value = '创作者作品加载失败，请重试';
+        return;
+      }
+      if (reset) {
+        _feedPool.clear();
+        _feedSeen.clear();
+      }
+      for (final item in collected) {
+        if (_feedSeen.add(item.id)) _feedPool.add(item);
+      }
+      final ordered = _feedPool.indexed.map((entry) => (
+        entry.$1,
+        entry.$2,
+        DateTime.tryParse(entry.$2.publishedAt ?? ''),
+      )).toList()
+        ..sort((left, right) {
+          if (left.$3 == null && right.$3 != null) return 1;
+          if (left.$3 != null && right.$3 == null) return -1;
+          final byDate = left.$3 != null && right.$3 != null
+              ? right.$3!.compareTo(left.$3!)
+              : 0;
+          return byDate != 0 ? byDate : left.$1.compareTo(right.$1);
+        });
+      _feedPool
+        ..clear()
+        ..addAll(ordered.map((entry) => entry.$2));
+      _aggregateNextPages
+        ..clear()
+        ..addAll(nextPages);
+      _aggregateFinished
+        ..clear()
+        ..addAll(finished);
+      _feedOwner = allSubs;
+      _feedHasMore = paths.any((path) => !finished.contains(path));
+      feedLastLoadWasAppend = false;
+      feedReplacementGeneration.value++;
+      feedVideos.assignAll(_feedPool);
+      feedTotalCount.value = _feedPool.length;
+      if (failures > 0) feedError.value = '部分创作者加载失败，点击重试';
+    } finally {
+      if (request == _feedRequest) isLoadingFeed.value = false;
+    }
+  }
+
   /// 上滑到底时调用：**追加**下一页，已有内容不消失（用户明确要求）。
   Future<void> loadMoreFeed() async {
     if (isLoadingFeed.value || isLoadingSubscriptions.value) return;
@@ -943,20 +1282,36 @@ class PornHubController extends GetxController {
   bool feedLastLoadWasAppend = false;
   final RxInt feedReplacementGeneration = 0.obs;
 
-  Future<void> loadFavorites({int targetPage = 1, bool append = false}) async {
+  Future<void> loadFavorites({int targetPage = 1, bool append = false, bool force = false}) async {
     if (isLoadingFavorites.value) return;
     if (!isLoggedIn) {
       favoritesError.value = '请先登录 PornHub';
       return;
     }
+    final snapKey = '${_mineCachePrefix()}_favorites_v1';
+    var hadCache = false;
+    if (!force && !append && targetPage == 1) {
+      if (favorites.isNotEmpty) return;
+      final snap = DiskJsonSnapshotCache.instance.peekMemory(snapKey) ?? await DiskJsonSnapshotCache.instance.readJson(snapKey);
+      if (!isClosed && snap != null) {
+        final cached = _decodeVideos(snap['items']);
+        if (cached.isNotEmpty) {
+          favorites.assignAll(cached);
+          favoritesPage.value = 1;
+          favoritesHasMore.value = snap['hasMore'] == true;
+          favoritesError.value = null;
+          hadCache = true;
+        }
+      }
+    }
     final request = ++_favoritesRequest;
-    isLoadingFavorites.value = true;
+    if (!hadCache) isLoadingFavorites.value = true;
     favoritesError.value = null;
     try {
       final page = await _source.fetchFavorites(page: targetPage);
       if (request != _favoritesRequest || isClosed) return;
-      if (page.summary == PornHubSource.requestFailureMessage) {
-        favoritesError.value = page.summary;
+      if (PornHubSource.isRequestFailure(page.summary)) {
+        if (!hadCache) favoritesError.value = page.summary;
         return;
       }
       if (append) {
@@ -966,11 +1321,17 @@ class PornHubController extends GetxController {
       }
       favoritesPage.value = page.page;
       favoritesHasMore.value = page.hasMore;
-      if (page.items.isEmpty && page.summary != null) {
+      if (!append && targetPage == 1 && page.items.isNotEmpty) {
+        unawaited(DiskJsonSnapshotCache.instance.writeJson(snapKey, {
+          'items': page.items.map((v) => v.toJson()).toList(),
+          'hasMore': page.hasMore,
+        }));
+      }
+      if (page.items.isEmpty && page.summary != null && !hadCache) {
         favoritesError.value = page.summary;
       }
     } catch (e) {
-      if (request == _favoritesRequest) {
+      if (request == _favoritesRequest && !hadCache) {
         favoritesError.value = '获取收藏失败，请重试';
       }
     } finally {
@@ -979,20 +1340,38 @@ class PornHubController extends GetxController {
   }
 
   /// 观看历史 `/users/<name>/videos/recent`
-  Future<void> loadHistory({int targetPage = 1, bool append = false}) async {
+  Future<void> loadHistory({int targetPage = 1, bool append = false, bool force = false}) async {
     if (isLoadingHistory.value) return;
     if (!isLoggedIn) {
       historyError.value = '请先登录 PornHub';
       return;
     }
+    final snapKey = '${_mineCachePrefix()}_history_v1';
+    var hadCache = false;
+    if (!force && !append && targetPage == 1) {
+      if (history.isNotEmpty) return;
+      final snap = DiskJsonSnapshotCache.instance.peekMemory(snapKey) ?? await DiskJsonSnapshotCache.instance.readJson(snapKey);
+      if (!isClosed && snap != null) {
+        final cached = _decodeVideos(snap['items']);
+        if (cached.isNotEmpty) {
+          history.assignAll(cached);
+          historyPage.value = 1;
+          historyHasMore.value = snap['hasMore'] == true;
+          final tot = (snap['totalItems'] as num?)?.toInt() ?? 0;
+          if (tot > 0) historyTotal.value = tot;
+          historyError.value = null;
+          hadCache = true;
+        }
+      }
+    }
     final request = ++_historyRequest;
-    isLoadingHistory.value = true;
+    if (!hadCache) isLoadingHistory.value = true;
     historyError.value = null;
     try {
       final page = await _source.fetchHistory(page: targetPage);
       if (request != _historyRequest || isClosed) return;
-      if (page.summary == PornHubSource.requestFailureMessage) {
-        historyError.value = page.summary;
+      if (PornHubSource.isRequestFailure(page.summary)) {
+        if (!hadCache) historyError.value = page.summary;
         return;
       }
       if (append) {
@@ -1002,29 +1381,48 @@ class PornHubController extends GetxController {
       }
       historyPage.value = page.page;
       historyHasMore.value = page.hasMore;
-      // 展示官网实际返回的最近观看记录数；不会用本机历史覆盖账号记录。
-      // 无记录时保持 null，
-      // 让 chip 只显示「历史」而不显示一个臆造的条数。
       historyTotal.value = page.totalItems > 0 ? page.totalItems : null;
-      if (page.items.isEmpty && page.summary != null) {
+      if (!append && targetPage == 1 && page.items.isNotEmpty) {
+        unawaited(DiskJsonSnapshotCache.instance.writeJson(snapKey, {
+          'items': page.items.map((v) => v.toJson()).toList(),
+          'hasMore': page.hasMore,
+          'totalItems': page.totalItems,
+        }));
+      }
+      if (page.items.isEmpty && page.summary != null && !hadCache) {
         historyError.value = page.summary;
       }
     } catch (e) {
-      if (request == _historyRequest) historyError.value = '获取历史失败，请重试';
+      if (request == _historyRequest && !hadCache) historyError.value = '获取历史失败，请重试';
     } finally {
       if (request == _historyRequest) isLoadingHistory.value = false;
     }
   }
 
   /// 我收藏的片单 `/users/<name>/playlists/favorites`
-  Future<void> loadMyPlaylists() async {
+  Future<void> loadMyPlaylists({bool force = false}) async {
     if (isLoadingMyPlaylists.value) return;
     if (!isLoggedIn) {
       myPlaylistsError.value = '请先登录 PornHub';
       return;
     }
+    final snapKey = '${_mineCachePrefix()}_saved_playlists_v1';
+    var hadCache = false;
+    if (!force) {
+      if (myPlaylists.isNotEmpty) return;
+      final snap = DiskJsonSnapshotCache.instance.peekMemory(snapKey) ?? await DiskJsonSnapshotCache.instance.readJson(snapKey);
+      if (!isClosed && snap != null) {
+        final cached = _decodePlaylists(snap['items']);
+        if (cached.isNotEmpty) {
+          myPlaylists.assignAll(cached);
+          playlistTotal.value = cached.length;
+          myPlaylistsError.value = null;
+          hadCache = true;
+        }
+      }
+    }
     final request = ++_myPlaylistsRequest;
-    isLoadingMyPlaylists.value = true;
+    if (!hadCache) isLoadingMyPlaylists.value = true;
     myPlaylistsError.value = null;
     try {
       final list = await _source.fetchUserPlaylists();
@@ -1032,20 +1430,19 @@ class PornHubController extends GetxController {
       myPlaylists.assignAll(list);
       playlistTotal.value = list.length;
       isLoadingMyPlaylists.value = false;
-      if (list.isEmpty) {
-        _playlistVideosRequest++;
-        selectedPlaylistId.value = null;
-        playlistVideos.clear();
-        playlistHasMore.value = false;
-        isLoadingPlaylistVideos.value = false;
+      if (list.isNotEmpty) {
+        unawaited(DiskJsonSnapshotCache.instance.writeJson(snapKey, {
+          'items': list.map(_encodePlaylist).toList(),
+        }));
       }
-      if (list.isNotEmpty &&
-          !list.any((p) => p.id == selectedPlaylistId.value)) {
+      if (list.isEmpty) {
+        myPlaylistsError.value = '还没有收藏任何片单';
+      } else if (mineSectionIndex.value == 2 && !list.any((p) => p.id == selectedSavedPlaylistId.value)) {
+        selectedSavedPlaylistId.value = list.first.id;
         await loadPlaylistVideos(list.first.id);
       }
-      if (list.isEmpty) myPlaylistsError.value = '还没有收藏任何片单';
     } catch (e) {
-      if (request == _myPlaylistsRequest) {
+      if (request == _myPlaylistsRequest && !hadCache) {
         myPlaylistsError.value = '获取片单失败，请重试';
       }
     } finally {
@@ -1057,22 +1454,41 @@ class PornHubController extends GetxController {
   ///
   /// 写法与 [loadMyPlaylists] 一致：request-id 防竞态 + isClosed 判断，
   /// 避免旧请求把已切换页面的结果盖回来。
-  Future<void> loadPublicPlaylists() async {
+  Future<void> loadPublicPlaylists({bool force = false}) async {
     if (isLoadingPublicPlaylists.value) return;
     if (!isLoggedIn) {
       publicPlaylistsError.value = '请先登录 PornHub';
       return;
     }
+    final snapKey = '${_mineCachePrefix()}_public_playlists_v1';
+    var hadCache = false;
+    if (!force) {
+      if (publicPlaylists.isNotEmpty) return;
+      final snap = DiskJsonSnapshotCache.instance.peekMemory(snapKey) ?? await DiskJsonSnapshotCache.instance.readJson(snapKey);
+      if (!isClosed && snap != null) {
+        final cached = _decodePlaylists(snap['items']);
+        if (cached.isNotEmpty) {
+          publicPlaylists.assignAll(cached);
+          publicPlaylistsError.value = null;
+          hadCache = true;
+        }
+      }
+    }
     final request = ++_publicPlaylistsRequest;
-    isLoadingPublicPlaylists.value = true;
+    if (!hadCache) isLoadingPublicPlaylists.value = true;
     publicPlaylistsError.value = null;
     try {
       final list = await _source.fetchPublicPlaylists();
       if (request != _publicPlaylistsRequest || isClosed) return;
       publicPlaylists.assignAll(list);
-      if (list.isEmpty) publicPlaylistsError.value = '还没有创建片单';
+      if (list.isNotEmpty) {
+        unawaited(DiskJsonSnapshotCache.instance.writeJson(snapKey, {
+          'items': list.map(_encodePlaylist).toList(),
+        }));
+      }
+      if (list.isEmpty && !hadCache) publicPlaylistsError.value = '还没有创建片单';
     } catch (e) {
-      if (request == _publicPlaylistsRequest) {
+      if (request == _publicPlaylistsRequest && !hadCache) {
         publicPlaylistsError.value = '获取片单失败，请重试';
       }
     } finally {
@@ -1098,7 +1514,7 @@ class PornHubController extends GetxController {
     isLoadingPlaylistVideos.value = true;
     playlistVideosError.value = null;
     try {
-      final page = await _source.fetchPlaylistVideos(
+      final page = await _source.fetchPersonalPlaylistVideos(
         id,
         page: _playlistNextPage,
       );
@@ -1107,7 +1523,7 @@ class PornHubController extends GetxController {
           selectedPlaylistId.value != id) {
         return;
       }
-      if (page.summary == PornHubSource.requestFailureMessage) {
+      if (PornHubSource.isRequestFailure(page.summary)) {
         throw const PornHubRequestException();
       }
       final seen = playlistVideos.map((v) => v.id).toSet();
@@ -1128,30 +1544,74 @@ class PornHubController extends GetxController {
   Future<void> loadPlaylistVideos(
     String playlistId, {
     int targetPage = 1,
+    bool force = false,
   }) async {
-    if (selectedPlaylistId.value != playlistId) playlistVideos.clear();
+    final switched = selectedPlaylistId.value != playlistId;
     selectedPlaylistId.value = playlistId;
+    final snapKey = '${_mineCachePrefix()}_pl_${playlistId}_v1';
+    if (!force && targetPage == 1) {
+      final mem = _playlistVideosMemCache[playlistId];
+      if (mem != null) {
+        ++_playlistVideosRequest;
+        playlistVideos.assignAll(mem.items);
+        _playlistNextPage = mem.nextPage;
+        playlistHasMore.value = mem.hasMore;
+        playlistVideosError.value = null;
+        isLoadingPlaylistVideos.value = false;
+        return;
+      }
+    }
+    var hadDiskCache = false;
     final request = ++_playlistVideosRequest;
-    isLoadingPlaylistVideos.value = true;
-    playlistVideosError.value = null;
+    if (!force && targetPage == 1) {
+      final syncSnap = DiskJsonSnapshotCache.instance.peekMemory(snapKey);
+      final snap = syncSnap ?? await DiskJsonSnapshotCache.instance.readJson(snapKey);
+      if (request != _playlistVideosRequest || isClosed) return;
+      if (snap != null) {
+        final cached = _decodeVideos(snap['items']);
+        if (cached.isNotEmpty) {
+          playlistVideos.assignAll(cached);
+          _playlistNextPage = 2;
+          playlistHasMore.value = snap['hasMore'] == true;
+          playlistVideosError.value = null;
+          isLoadingPlaylistVideos.value = false;
+          _playlistVideosMemCache[playlistId] = (items: cached, hasMore: playlistHasMore.value, nextPage: 2);
+          hadDiskCache = true;
+        }
+      }
+    }
+    if (!hadDiskCache) {
+      if (switched) playlistVideos.clear();
+      isLoadingPlaylistVideos.value = true;
+      playlistVideosError.value = null;
+    }
     try {
-      final page = await _source.fetchPlaylistVideos(
+      final page = await _source.fetchPersonalPlaylistVideos(
         playlistId,
         page: targetPage,
       );
       if (request != _playlistVideosRequest || isClosed) return;
-      if (page.summary == PornHubSource.requestFailureMessage) {
-        playlistVideosError.value = page.summary;
+      if (PornHubSource.isRequestFailure(page.summary)) {
+        if (!hadDiskCache) playlistVideosError.value = page.summary;
         return;
       }
       playlistVideos.assignAll(page.items);
       _playlistNextPage = page.page + 1;
       playlistHasMore.value = page.hasMore;
-      if (page.items.isEmpty && page.summary != null) {
+      if (targetPage == 1) {
+        _playlistVideosMemCache[playlistId] = (items: List<VideoItem>.of(page.items), hasMore: page.hasMore, nextPage: _playlistNextPage);
+        if (page.items.isNotEmpty) {
+          unawaited(DiskJsonSnapshotCache.instance.writeJson(snapKey, {
+            'items': page.items.map((v) => v.toJson()).toList(),
+            'hasMore': page.hasMore,
+          }));
+        }
+      }
+      if (page.items.isEmpty && page.summary != null && !hadDiskCache) {
         playlistVideosError.value = page.summary;
       }
     } catch (e) {
-      if (request == _playlistVideosRequest) {
+      if (request == _playlistVideosRequest && !hadDiskCache) {
         playlistVideosError.value = '获取片单视频失败，请重试';
       }
     } finally {
@@ -1180,9 +1640,6 @@ class PornHubListState {
   // Keep the controller's existing writable request epoch and retry policy.
   int request = 0;
 }
-
-/// 「我的 · 收藏」板块下的二级选择：我的视频 / 我的片单。
-enum PornHubMineSub { videos, playlists }
 
 /// 订阅页的二级选择：视频（原聚合流）/ 切片。
 enum PornHubMediaType { videos, clips }

@@ -9,7 +9,11 @@
 library;
 
 import 'dart:async';
+import 'dart:io';
 
+import 'package:dio/dio.dart';
+
+import 'package:flutter/widgets.dart' show Curves, ScrollController;
 import 'package:flutter/material.dart' show BoxFit, WidgetsBinding;
 import 'package:flutter/services.dart';
 import 'package:flutter_volume_controller/flutter_volume_controller.dart';
@@ -27,9 +31,12 @@ import '../../data/sources/hanime1_source.dart';
 import '../../data/sources/watch_history.dart';
 import '../../services/hanime_mp4_range_proxy.dart';
 import '../../services/hls_cache_proxy.dart';
+import '../../services/hls_parser.dart';
 import '../../services/media3_cache_service.dart';
+import '../../widgets/app_toast.dart';
 import '../../services/player_service.dart';
 import '../../services/preload_service.dart';
+import '../../services/smart_preload_service.dart';
 import '../../services/user_service.dart';
 
 class PlayerController extends GetxController {
@@ -84,6 +91,528 @@ class PlayerController extends GetxController {
 
   // 控制层显隐状态与定时器
   final RxBool showControls = true.obs;
+  final RxBool showPlaylistDrawer = false.obs;
+  final RxDouble nextPreloadProgress = 0.0.obs;
+  final RxString nextPreloadVideoId = ''.obs;
+  int _nextPreloadGen = 0;
+  Timer? _nextPreloadTimer;
+  StreamSubscription<Media3PreloadProgress>? _nextPreloadSub;
+  String? _nextHeadTask;
+  CancelToken? _nextManifestToken;
+  Future<void> _nextHeadCancellation = Future<void>.value();
+
+  void _cancelNextHead() {
+    _nextManifestToken?.cancel('next video changed');
+    _nextManifestToken = null;
+    final task = _nextHeadTask;
+    _nextHeadTask = null;
+    if (task != null) {
+      _nextHeadCancellation = _nextHeadCancellation.then(
+        (_) => Media3CacheService.cancelPreload(task),
+      );
+    }
+  }
+
+  final RxList<VideoItem> authorPlaylistVideos = <VideoItem>[].obs;
+  final RxInt authorPlaylistPage = 1.obs;
+  final RxInt authorPlaylistTotalPages = 1.obs;
+  final RxBool authorPlaylistHasMore = false.obs;
+  final RxBool authorPlaylistLoading = false.obs;
+  final RxList<({int page, List<VideoItem> videos})> authorPlaylistChunks =
+      <({int page, List<VideoItem> videos})>[].obs;
+  final RxList<VideoItem> lockedRelatedPlaylist = <VideoItem>[].obs;
+  final RxBool playlistSortOldestFirst = false.obs;
+  final ScrollController playlistDrawerScrollController = ScrollController();
+  String _authorPlaylistKey = '';
+  int _authorPlaylistRequest = 0;
+
+  String _videoSourceId(VideoItem? item) {
+    if (item == null) return '';
+    if ((item.detailUrl ?? '').contains('hanime1.me')) return 'hanime1';
+    final fallback = Get.isRegistered<VideoSource>()
+        ? Get.find<VideoSource>()
+        : SourceRegistry.defaultSource;
+    return SourceRegistry.forVideo(item, fallback: fallback).id;
+  }
+
+  bool _isHanime1Video(VideoItem? item) => _videoSourceId(item) == 'hanime1';
+
+  bool _usesLockedRelatedPlaylist(VideoItem? item) {
+    final id = _videoSourceId(item);
+    return id == 'taiav' || id == 'site91md';
+  }
+
+  void _captureLockedRelatedPlaylist(VideoItem owner, List<VideoItem> related) {
+    if (!_usesLockedRelatedPlaylist(owner)) return;
+    if (lockedRelatedPlaylist.isNotEmpty || related.isEmpty) return;
+    final seen = <String>{};
+    final items = <VideoItem>[];
+    for (final v in <VideoItem>[owner, ...related]) {
+      if (seen.add(v.id)) items.add(v);
+    }
+    lockedRelatedPlaylist.assignAll(items);
+  }
+
+  void _clearAuthorPlaylistState() {
+    _authorPlaylistRequest++;
+    _authorPlaylistKey = '';
+    authorPlaylistVideos.clear();
+    authorPlaylistChunks.clear();
+    authorPlaylistHasMore.value = false;
+    authorPlaylistLoading.value = false;
+  }
+
+  void setPlaylistSortOldestFirst(bool oldest) {
+    if (playlistSortOldestFirst.value == oldest) return;
+    playlistSortOldestFirst.value = oldest;
+    scrollPlaylistDrawerToCurrent(animate: true);
+  }
+
+  void scrollPlaylistDrawerToCurrent({bool animate = false}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (isClosed || !playlistDrawerScrollController.hasClients) return;
+      final activeId = video.value?.id;
+      if (activeId == null) return;
+      final items = drawerPlaylistItems;
+      var rowIndex = items.indexWhere((e) => e.id == activeId);
+      if (rowIndex < 0) return;
+      // 若正在按分页块展示且未倒序，需计入前面的分页分割条偏移
+      if (!playlistSortOldestFirst.value && authorPlaylistChunks.isNotEmpty) {
+        var idx = 0;
+        var found = -1;
+        for (final c in authorPlaylistChunks) {
+          for (final v in c.videos) {
+            if (v.id == activeId) {
+              found = idx;
+              break;
+            }
+            idx++;
+          }
+          if (found >= 0) break;
+          idx++;
+        }
+        if (found >= 0) rowIndex = found;
+      }
+      const itemExtent = 82.0;
+      final pos = playlistDrawerScrollController.position;
+      final target = (rowIndex * itemExtent - (pos.viewportDimension - itemExtent) / 2)
+          .clamp(0.0, pos.maxScrollExtent);
+      if (animate) {
+        unawaited(
+          playlistDrawerScrollController.animateTo(
+            target,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+          ),
+        );
+      } else {
+        playlistDrawerScrollController.jumpTo(target);
+      }
+    });
+  }
+
+  List<VideoItem> get drawerPlaylistItems {
+    final cur = video.value;
+    final List<VideoItem> raw;
+    if (_isHanime1Video(cur)) {
+      raw = playlistEpisodes.isNotEmpty
+          ? playlistEpisodes.toList(growable: false)
+          : <VideoItem>[?cur, ...relatedVideos];
+    } else if (_usesLockedRelatedPlaylist(cur)) {
+      raw = lockedRelatedPlaylist.isNotEmpty
+          ? lockedRelatedPlaylist.toList(growable: false)
+          : <VideoItem>[?cur, ...relatedVideos];
+    } else {
+      raw = authorPlaylistVideos.isNotEmpty
+          ? authorPlaylistVideos.toList(growable: false)
+          : (authorPlaylistLoading.value
+              ? <VideoItem>[?cur]
+              : (playlistEpisodes.isNotEmpty
+                  ? playlistEpisodes.toList(growable: false)
+                  : <VideoItem>[?cur, ...relatedVideos]));
+    }
+    final seen = <String>{};
+    final dedup = <VideoItem>[];
+    for (final item in raw) {
+      if (item.id.startsWith('artist:')) continue;
+      if (seen.add(item.id)) dedup.add(item);
+    }
+    return playlistSortOldestFirst.value
+        ? dedup.reversed.toList(growable: false)
+        : dedup;
+  }
+
+  void openPlaylistDrawer() {
+    showPlaylistDrawer.value = true;
+    _hideTimer?.cancel();
+    final cur = video.value;
+    if (cur == null) return;
+    if (_isHanime1Video(cur)) {
+      _clearAuthorPlaylistState();
+      _refreshPlaylistEpisodes(cur);
+      scrollPlaylistDrawerToCurrent();
+      return;
+    }
+    if (_usesLockedRelatedPlaylist(cur)) {
+      _clearAuthorPlaylistState();
+      _captureLockedRelatedPlaylist(cur, relatedVideos);
+      scrollPlaylistDrawerToCurrent();
+      return;
+    }
+    final key = '${cur.author}|${cur.authorUrl ?? ''}';
+    if (_authorPlaylistKey != key || authorPlaylistVideos.isEmpty) {
+      unawaited(loadAuthorPlaylist(page: 1, append: false));
+    }
+    scrollPlaylistDrawerToCurrent();
+  }
+
+  Future<void> loadAuthorPlaylist({int page = 1, bool append = false}) async {
+    final cur = video.value;
+    if (cur == null || authorPlaylistLoading.value) return;
+    if (_isHanime1Video(cur) || _usesLockedRelatedPlaylist(cur)) {
+      _clearAuthorPlaylistState();
+      return;
+    }
+    if (append && authorPlaylistChunks.any((c) => c.page == page)) return;
+    final fallback = Get.isRegistered<VideoSource>()
+        ? Get.find<VideoSource>()
+        : SourceRegistry.defaultSource;
+    final source = SourceRegistry.forVideo(cur, fallback: fallback);
+    var author = cur.author.trim();
+    var authorUrl = (cur.authorUrl ?? '').trim();
+    if (source is Site91Source && author.isEmpty) {
+      try {
+        final enriched = await source.waitForDetailEnrichment(cur.detailUrl ?? cur.id);
+        if (enriched != null && enriched.video.author.trim().isNotEmpty) {
+          author = enriched.video.author.trim();
+          authorUrl = (enriched.video.authorUrl ?? '').trim();
+        }
+      } catch (_) {}
+    }
+    final key = '${source.id}|$author|$authorUrl';
+    if (author.isEmpty && authorUrl.isEmpty) return;
+    final req = ++_authorPlaylistRequest;
+    _authorPlaylistKey = key;
+    authorPlaylistLoading.value = true;
+    try {
+      VideoPage? res;
+      if (source is PornHubSource) {
+        var creatorPath = authorUrl;
+        if (creatorPath.isEmpty) {
+          try {
+            final extra = await source.fetchDetailExtra(cur.id);
+            creatorPath = extra.creatorPath;
+          } catch (_) {}
+        }
+        if (creatorPath.isNotEmpty) {
+          res = await source.fetchCreatorVideos(creatorPath, page: page);
+        }
+      } else if (author.isNotEmpty) {
+        res = await source.search(
+          query: SearchQuery(
+            keyword: author,
+            searchType: SearchType.authorId,
+            author: author,
+            sort: SortOrder.newest,
+          ),
+          page: page,
+        );
+        if (res.items.isEmpty && source is Site91Source) {
+          final byName = await source.search(
+            query: SearchQuery(
+              keyword: author,
+              searchType: SearchType.videoName,
+              sort: SortOrder.newest,
+            ),
+            page: page,
+          );
+          if (byName.items.isNotEmpty) {
+            final exact = byName.items.where((v) => v.author.trim() == author).toList(growable: false);
+            res = VideoPage(
+              items: exact.isNotEmpty ? exact : byName.items,
+              page: byName.page,
+              hasMore: byName.hasMore,
+              totalPages: byName.totalPages,
+            );
+          }
+        }
+      }
+      if (isClosed || req != _authorPlaylistRequest) return;
+      if (res != null && res.items.isNotEmpty) {
+        if (append) {
+          final existing = authorPlaylistVideos.map((e) => e.id).toSet();
+          final added = res.items.where((e) => existing.add(e.id)).toList(growable: false);
+          authorPlaylistVideos.addAll(added);
+          final chunks = authorPlaylistChunks.where((c) => c.page != res!.page).toList();
+          chunks.add((page: res.page, videos: added.isNotEmpty ? added : res.items));
+          chunks.sort((a, b) => a.page.compareTo(b.page));
+          authorPlaylistChunks.assignAll(chunks);
+        } else {
+          authorPlaylistVideos.assignAll(res.items);
+          authorPlaylistChunks.assignAll([(page: res.page, videos: res.items)]);
+        }
+        authorPlaylistPage.value = authorPlaylistChunks.isNotEmpty ? authorPlaylistChunks.last.page : res.page;
+        authorPlaylistHasMore.value = res.hasMore;
+        authorPlaylistTotalPages.value = res.totalPages > 0 ? res.totalPages : (res.hasMore ? res.page + 1 : res.page);
+        if (!append && showPlaylistDrawer.value) scrollPlaylistDrawerToCurrent();
+      } else if (!append && page == 1) {
+        authorPlaylistHasMore.value = false;
+      }
+    } catch (e) {
+      AppLogger.w('Player', '加载博主播放列表失败: $e');
+    } finally {
+      if (!isClosed && req == _authorPlaylistRequest) {
+        authorPlaylistLoading.value = false;
+      }
+    }
+  }
+
+  void closePlaylistDrawer() {
+    if (showPlaylistDrawer.value) {
+      showPlaylistDrawer.value = false;
+      _startHideControlsTimer();
+    }
+  }
+
+  VideoItem? get prevPlaylistVideo {
+    final curId = video.value?.id;
+    final items = drawerPlaylistItems;
+    if (curId == null || items.length < 2) return null;
+    final idx = items.indexWhere((e) => e.id == curId);
+    return idx > 0 ? items[idx - 1] : null;
+  }
+
+  VideoItem? get nextPlaylistVideo {
+    final curId = video.value?.id;
+    final items = drawerPlaylistItems;
+    if (curId == null || items.isEmpty) return null;
+    final idx = items.indexWhere((e) => e.id == curId);
+    if (idx >= 0 && idx + 1 < items.length) return items[idx + 1];
+    if (idx < 0) return items.first;
+    return null;
+  }
+
+  void playPreviousVideo() {
+    final target = prevPlaylistVideo;
+    if (target == null) {
+      AppToast.show('已经是第一个视频');
+      return;
+    }
+    closePlaylistDrawer();
+    unawaited(switchVideo(target));
+  }
+
+  void playNextVideo() {
+    final target = nextPlaylistVideo;
+    if (target == null) {
+      AppToast.show('已经是最后一个视频');
+      return;
+    }
+    closePlaylistDrawer();
+    unawaited(switchVideo(target));
+  }
+
+  void _scheduleNextVideoHeadPreload() {
+    _cancelNextHead();
+    _nextPreloadTimer?.cancel();
+    _nextPreloadSub?.cancel();
+    final gen = ++_nextPreloadGen;
+    nextPreloadProgress.value = 0.0;
+    // 严格优先级：1.本视频首帧稳定播放 -> 2.下一集首段预加载 -> 3.播放列表加载
+    _nextPreloadTimer = Timer(const Duration(milliseconds: 800), () {
+      if (!isClosed && gen == _nextPreloadGen) {
+        unawaited(_runNextVideoHeadPreload(gen));
+      }
+    });
+  }
+
+  Future<void> _runNextVideoHeadPreload(int gen) async {
+    if (isClosed || gen != _nextPreloadGen) return;
+    final cur = video.value;
+    if (cur == null) return;
+    // Priority 1 保护：若本视频尚未推进首帧或正在缓冲，绝不让预加载抢带宽
+    for (var i = 0; i < 16 && (!_firstPlaybackPositionLogged || buffering.value); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      if (isClosed || gen != _nextPreloadGen) return;
+    }
+    if (!_firstPlaybackPositionLogged) return;
+    if (_isHanime1Video(cur)) {
+      _refreshPlaylistEpisodes(cur);
+    }
+    // Priority 2：先用内存中已有的候选预加载下一集首段（够秒播即截断），绝不先发播放列表请求抢网
+    final initialNext = nextPlaylistVideo;
+    if (initialNext != null && !initialNext.id.startsWith('artist:')) {
+      await _preloadSingleNextVideoHead(initialNext, gen);
+      if (isClosed || gen != _nextPreloadGen) return;
+    }
+    // Priority 3：预加载完成后，再后台按需加载作者播放列表（Hanime1 用视频页列表，跳过）
+    if (!_isHanime1Video(cur) && !_usesLockedRelatedPlaylist(cur) && authorPlaylistVideos.isEmpty) {
+      await loadAuthorPlaylist(page: 1, append: false);
+      if (isClosed || gen != _nextPreloadGen) return;
+      final afterListNext = nextPlaylistVideo;
+      if (afterListNext != null &&
+          !afterListNext.id.startsWith('artist:') &&
+          afterListNext.id != nextPreloadVideoId.value) {
+        await _preloadSingleNextVideoHead(afterListNext, gen);
+      }
+    }
+  }
+
+  Future<void> _preloadSingleNextVideoHead(VideoItem next, int gen) async {
+    if (nextPreloadVideoId.value == next.id && nextPreloadProgress.value >= 1.0) {
+      return;
+    }
+    nextPreloadVideoId.value = next.id;
+    nextPreloadProgress.value = 0.08;
+    try {
+      final fallback = Get.isRegistered<VideoSource>()
+          ? Get.find<VideoSource>()
+          : SourceRegistry.defaultSource;
+      final src = SourceRegistry.forVideo(next, fallback: fallback);
+      var streamUrl = next.hlsUrl.trim();
+      if (streamUrl.isEmpty) {
+        final cached = src.getCachedHlsUrl(next.id);
+        if (cached != null && cached.isNotEmpty) {
+          streamUrl = cached;
+        } else {
+          final detail = await src.fetchDetailAnonymously(
+            next.detailUrl ?? next.id,
+          );
+          if (isClosed || gen != _nextPreloadGen) return;
+          streamUrl = detail?.video.hlsUrl.trim() ?? '';
+        }
+      }
+      if (streamUrl.isEmpty || isClosed || gen != _nextPreloadGen) {
+        nextPreloadProgress.value = 0.0;
+        return;
+      }
+      nextPreloadProgress.value = 0.35;
+      final isMp4 = HanimeMp4RangeProxy.isMp4Url(streamUrl);
+      final isFullSpeed = HlsCacheProxy.instance.isFullSpeedEnabled.value;
+      if (isMp4 && isFullSpeed && HanimeMp4RangeProxy.instance.port > 0) {
+        nextPreloadProgress.value = 0.55;
+        final ok = await HanimeMp4RangeProxy.instance.prefetchInitial(
+          videoId: next.id,
+          url: streamUrl,
+          referer: next.detailUrl ?? 'https://hanime1.me/',
+          firstChunkOnly: true,
+        );
+        if (isClosed || gen != _nextPreloadGen) return;
+        nextPreloadProgress.value = ok ? 1.0 : 0.35;
+        return;
+      }
+      final nextWarm = next.copyWith(hlsUrl: streamUrl);
+      if (Platform.isAndroid &&
+          (PlayerService.instance.usesNativeMediaCache ||
+              src.id == 'site91' ||
+              src.id == 'pornhub')) {
+        final headers = <String, String>{
+          'Referer': src.id == 'pornhub'
+              ? 'https://cn.pornhub.com/'
+              : (next.detailUrl ??
+                  (src.id == 'hanime1'
+                      ? 'https://hanime1.me/'
+                      : 'https://91porny.com/')),
+          if (src.id == 'pornhub') 'Cookie': 'age_verified=1; platform=pc',
+        };
+        final manifestToken = CancelToken();
+        _nextManifestToken = manifestToken;
+        final variant = isMp4
+            ? 0
+            : await _highestVariantIndex(streamUrl, headers, manifestToken);
+        if (identical(_nextManifestToken, manifestToken)) {
+          _nextManifestToken = null;
+        }
+        if (variant == null || isClosed || gen != _nextPreloadGen) return;
+        await _nextHeadCancellation;
+        if (isClosed || gen != _nextPreloadGen) return;
+        final task = 'next-head:${next.id}';
+        _nextHeadTask = task;
+        _nextPreloadSub = Media3CacheService.progress.listen((update) {
+          if (isClosed || gen != _nextPreloadGen || update.taskId != task) return;
+          if (update.finished) {
+            nextPreloadProgress.value = 1.0;
+          } else if (update.hasError) {
+            nextPreloadProgress.value = 0.0;
+          }
+        });
+        final accepted = await Media3CacheService.preload(
+          taskId: task,
+          url: streamUrl,
+          isHls: !isMp4,
+          headers: headers,
+          userAgent: PlayerService.defaultUserAgent,
+          variantIndex: variant,
+          durationUs: 1,
+          lengthBytes: 1024 * 1024,
+        );
+        if (isClosed || gen != _nextPreloadGen) {
+          await Media3CacheService.cancelPreload(task);
+          return;
+        }
+        if (!accepted) {
+          nextPreloadProgress.value = 0.0;
+        } else if (nextPreloadProgress.value < 1.0) {
+          nextPreloadProgress.value = 0.55;
+        }
+      } else {
+        nextPreloadProgress.value = 0.55;
+        await PlayerService.instance.preOpen(nextWarm);
+        if (isClosed || gen != _nextPreloadGen) return;
+        nextPreloadProgress.value =
+            PlayerService.instance.isPreplaying(nextWarm) ? 1.0 : 0.35;
+      }
+    } catch (e) {
+      AppLogger.w('NextPreload', '下一集预热异常 id=${next.id}: $e');
+      if (!isClosed && gen == _nextPreloadGen && nextPreloadProgress.value < 0.35) {
+        nextPreloadProgress.value = 0.0;
+      }
+    }
+  }
+
+  Future<int?> _highestVariantIndex(
+    String url,
+    Map<String, String> headers,
+    CancelToken cancelToken,
+  ) async {
+    final client = Dio(BaseOptions(connectTimeout: const Duration(seconds: 5)));
+    try {
+      final response = await client.get<String>(
+        url,
+        cancelToken: cancelToken,
+        options: Options(
+          headers: {...headers, 'User-Agent': PlayerService.defaultUserAgent},
+          responseType: ResponseType.plain,
+          receiveTimeout: const Duration(seconds: 5),
+          sendTimeout: const Duration(seconds: 5),
+        ),
+      );
+      final playlist = HlsParser.parse(response.data ?? '', Uri.parse(url));
+      if (!playlist.isMaster || playlist.variants.isEmpty) return 0;
+      var bestIndex = 0;
+      var bestArea = -1;
+      var bestBandwidth = -1;
+      for (var i = 0; i < playlist.variants.length; i++) {
+        final variant = playlist.variants[i];
+        final dimensions = (variant.resolution ?? '').split(RegExp('[xX]'));
+        final width = dimensions.isNotEmpty ? int.tryParse(dimensions.first) ?? 0 : 0;
+        final height = dimensions.length > 1 ? int.tryParse(dimensions[1]) ?? 0 : 0;
+        final area = width * height;
+        final bandwidth = variant.bandwidth ?? 0;
+        if (area > bestArea || (area == bestArea && bandwidth > bestBandwidth)) {
+          bestIndex = i;
+          bestArea = area;
+          bestBandwidth = bandwidth;
+        }
+      }
+      return bestIndex;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   final RxBool controlsLocked = false.obs;
   final RxBool autoPlayNext = true.obs;
   final RxBool subtitlesEnabled = false.obs;
@@ -234,6 +763,7 @@ class PlayerController extends GetxController {
   @override
   void onInit() {
     super.onInit();
+    SmartPreloadService.instance.setPaused(true, 'player');
 
     // Stop other player routes before this one starts opening its stream.
     unawaited(_pauseOtherControllers(except: this));
@@ -261,6 +791,11 @@ class PlayerController extends GetxController {
       } else if (progress >= 0.999) {
         cacheDownloadFraction.value = 1.0;
       }
+      _refreshBufferedIndicator();
+    };
+    HanimeMp4RangeProxy.instance.onProgressUpdate = (id, fraction) {
+      if (id != video.value?.id) return;
+      cacheDownloadFraction.value = fraction.clamp(0.0, 1.0);
       _refreshBufferedIndicator();
     };
 
@@ -416,17 +951,8 @@ class PlayerController extends GetxController {
         val.position > Duration.zero &&
         !isAwaitingSeek) {
       _firstPlaybackPositionLogged = true;
-      final playingItem = video.value;
-      if (_isPornHubPlayback &&
-          playingItem != null &&
-          playingItem.hlsUrl.isNotEmpty) {
-        PreloadService.instance.scheduleNativePreload(
-          playingItem,
-          playingItem.hlsUrl,
-          full: true,
-          playbackStarted: true,
-        );
-      }
+      // Priority 1（本视频首帧推进）完成后，才按序调度 Priority 2（下一集预加载）-> Priority 3（播放列表）
+      _scheduleNextVideoHeadPreload();
       final openedAt = _playerOpenAt;
       if (openedAt != null) {
         AppLogger.i(
@@ -1474,6 +2000,10 @@ class PlayerController extends GetxController {
     isInitialized.value = false;
     playing.value = false;
     buffering.value = false;
+    _nextPreloadTimer?.cancel();
+    _nextPreloadSub?.cancel();
+    _cancelNextHead();
+    ++_nextPreloadGen;
     HlsCacheProxy.instance.stopCurrentAcceleration();
     if (old != null) {
       try {
@@ -1586,6 +2116,7 @@ class PlayerController extends GetxController {
           _videoPlayerController = preloaded;
           isInitialized.value = preloaded.value.isInitialized;
           preloaded.addListener(_onPlayerValueChanged);
+          // 等待首帧推进后再启动下一集预加载与播放列表加载
           resolving.value = false;
           resolveStatus.value = '';
           final activeVideo = item.copyWith(
@@ -1597,15 +2128,8 @@ class PlayerController extends GetxController {
           if (!preloaded.value.isPlaying) {
             preloaded.play();
           }
-          // 起播即开始全量预缓存（Android）：整片落进 Media3 共享缓存，
-          // 之后拖动、重播都走本地，不再碰网络。
-          if (!_isPornHubPlayback) {
-            PreloadService.instance.scheduleNativePreload(
-              activeVideo,
-              activeVideo.hlsUrl,
-              full: true,
-            );
-          }
+          // 先清退列表后台预加载；整片全量缓存待首帧推进后由 _onPlayerValueChanged 统一启动。
+          PreloadService.instance.cancelSpeculativeNativePreloads();
           _fetchDetailSilently(
             targetUrl,
             activeVideo,
@@ -1749,12 +2273,11 @@ class PlayerController extends GetxController {
         AppLogger.i('Player', '📺 写入 video.value（准备触发界面重建）');
         video.value = updated;
         relatedVideos.assignAll(detail.relatedVideos);
+        _captureLockedRelatedPlaylist(updated, detail.relatedVideos);
         AppLogger.i(
           'Player',
           '📚 相关推荐已写入（${detail.relatedVideos.length} 条），开始预加载',
         );
-        _preloadRelated(detail.relatedVideos, updated);
-        AppLogger.i('Player', '✅ _preloadRelated 已返回，即将出画');
         if (source is Site91Source && detail.video.title.isEmpty) {
           unawaited(
             _applySite91DetailEnrichmentLater(
@@ -1817,19 +2340,6 @@ class PlayerController extends GetxController {
   /// hanime1 只保留播放时的「极速加载」—— 那是 [HlsCacheProxy]，在 [_open] 里
   /// 独立触发后台 HLS 并发缓存，**不依赖**这里的预加载，所以关掉预加载不会
   /// 影响起播与播放体验。
-  void _preloadRelated(List<VideoItem> related, VideoItem owner) {
-    if (related.isEmpty) return;
-    final url = owner.detailUrl ?? '';
-    if (url.contains('hanime1.me') || url.contains('pornhub.com')) {
-      AppLogger.i(
-        'Player',
-        '${url.contains('pornhub.com') ? 'pornhub' : 'hanime1'} 跳过预加载（相关推荐 ${related.length} 条，仅保留播放时的极速加载）',
-      );
-      return;
-    }
-    PreloadService.instance.preloadList(related, isNewPage: false);
-  }
-
   /// 后台异步拉取详情（更新标题、作者、发布时间与相关推荐列表，不阻塞播放出画）
   void _fetchDetailSilently(
     String targetUrl,
@@ -1838,6 +2348,11 @@ class PlayerController extends GetxController {
   }) {
     final generation = _videoSwitchGeneration;
     unawaited(() async {
+      // Priority 1 保护：等本视频首帧推进（或最多 4 秒兜底）后再后台拉详情，绝不和起播抢网
+      for (var i = 0; i < 16 && !_firstPlaybackPositionLogged; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        if (isClosed || generation != _videoSwitchGeneration) return;
+      }
       try {
         final source = SourceRegistry.forVideo(
           currentVideo,
@@ -1863,7 +2378,7 @@ class PlayerController extends GetxController {
           );
           sourceVariants.assignAll(detail.variants);
           relatedVideos.assignAll(detail.relatedVideos);
-          _preloadRelated(detail.relatedVideos, currentVideo);
+          _captureLockedRelatedPlaylist(currentVideo, detail.relatedVideos);
           // 91 deliberately returns the stream URL first and enriches page
           // metadata/recommendations asynchronously. The normal resolution
           // branch awaits that enrichment, but the pre-open/direct-URL branches
@@ -1931,7 +2446,6 @@ class PlayerController extends GetxController {
       video.value = enriched;
       sourceVariants.assignAll(detail.variants);
       relatedVideos.assignAll(detail.relatedVideos);
-      _preloadRelated(detail.relatedVideos, enriched);
       AppLogger.i('Player', '91 播放详情已补齐：相关推荐 ${detail.relatedVideos.length} 条');
       update();
     } catch (e) {
@@ -2023,6 +2537,7 @@ class PlayerController extends GetxController {
 
       await _disposeCurrentPlayer();
       if (isClosed || generation != _videoSwitchGeneration) return;
+      PreloadService.instance.cancelSpeculativeNativePreloads();
 
       final controller = PlayerService.instance.createController(
         playUrl,
@@ -2046,6 +2561,7 @@ class PlayerController extends GetxController {
         '⚡ ${_playerSourceLabel()} 播放器就绪：${openTimer.elapsedMilliseconds}ms',
       );
       isInitialized.value = true;
+      // 等待首帧推进后再启动下一集预加载与播放列表加载
       update();
       if (startPosition > Duration.zero) {
         final target = startPosition > controller.value.duration
@@ -2063,15 +2579,7 @@ class PlayerController extends GetxController {
       } else {
         await controller.pause();
       }
-      // Give the player the first cold-start request before starting the full background
-      // cache, so preloading cannot delay initialization or the initial play command.
-      if (!_isPornHubPlayback) {
-        PreloadService.instance.scheduleNativePreload(
-          item,
-          playUrl,
-          full: true,
-        );
-      }
+      // 全量后台缓存已统一延迟到 _onPlayerValueChanged 首帧位置推进后启动，避免抢占首帧带宽。
       unawaited(refreshMediaTracks());
       if (generation != _videoSwitchGeneration) await controller.pause();
     } catch (e) {
@@ -2109,6 +2617,7 @@ class PlayerController extends GetxController {
   /// 切换到新的相关推荐视频并播放
   Future<void> switchVideo(VideoItem newVideo) async {
     AppLogger.i('Player', '切换视频: ${newVideo.title}');
+    unawaited(PreloadService.instance.stopActiveNativePreload(video.value?.id));
     _playRequestAt = DateTime.now();
     final generation = ++_videoSwitchGeneration;
     _hasAutoRetried = false;
@@ -2120,7 +2629,14 @@ class PlayerController extends GetxController {
     await _disposeCurrentPlayer();
     if (generation != _videoSwitchGeneration) return;
     video.value = newVideo;
+    if (_isHanime1Video(newVideo) || _usesLockedRelatedPlaylist(newVideo)) {
+      _clearAuthorPlaylistState();
+    }
+    if (!_usesLockedRelatedPlaylist(newVideo)) {
+      lockedRelatedPlaylist.clear();
+    }
     _refreshPlaylistEpisodes(newVideo);
+    if (showPlaylistDrawer.value) scrollPlaylistDrawerToCurrent(animate: true);
     sourceVariants.clear();
     audioTracks.clear();
     videoTracks.clear();
@@ -2130,28 +2646,6 @@ class PlayerController extends GetxController {
     buffered.value = Duration.zero;
     _pendingSeekPosition = Duration.zero;
     await _prepareAndOpen(newVideo);
-  }
-
-  void skipToPreviousEpisode() {
-    if (hasEpisodeNavigation) {
-      final index = currentEpisodeIndex;
-      if (index > 0) {
-        unawaited(switchVideo(playlistEpisodes[index - 1]));
-      }
-      return;
-    }
-    seekBy(-30);
-  }
-
-  void skipToNextEpisode() {
-    if (hasEpisodeNavigation) {
-      final index = currentEpisodeIndex;
-      if (index >= 0 && index < playlistEpisodes.length - 1) {
-        unawaited(switchVideo(playlistEpisodes[index + 1]));
-      }
-      return;
-    }
-    seekBy(30);
   }
 
   Future<void> reload() async {
@@ -2355,20 +2849,23 @@ class PlayerController extends GetxController {
   @override
   void onClose() {
     _videoSwitchGeneration++;
+    _nextPreloadTimer?.cancel();
+    _nextPreloadSub?.cancel();
+    _cancelNextHead();
     AppLogger.i(
       'Player',
       '⏹️ 销毁 PlayerController (id: $hashCode), 视频: ${video.value?.title}',
     );
     _activeControllers.remove(this);
-    if (_isPornHubPlayback) {
-      unawaited(
-        PreloadService.instance.stopPornHubNativePreload(video.value?.id),
-      );
-    }
+    unawaited(
+      PreloadService.instance.stopActiveNativePreload(video.value?.id),
+    );
     if (_activeControllers.isEmpty) {
       PreloadService.instance.setPlaybackActive(false);
       HlsCacheProxy.instance.stopCurrentAcceleration();
       HanimeMp4RangeProxy.instance.setPrefetchEnabled(false);
+    HanimeMp4RangeProxy.instance.onProgressUpdate = null;
+    playlistDrawerScrollController.dispose();
     }
     _hideTimer?.cancel();
     _brightnessTimer?.cancel();

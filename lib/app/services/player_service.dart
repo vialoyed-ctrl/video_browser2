@@ -5,14 +5,12 @@ library;
 import 'dart:async';
 import 'dart:io';
 
-import 'package:get/get.dart';
 import 'package:video_player/video_player.dart';
 
 import '../core/app_logger.dart';
 import '../data/models/video_item.dart';
 import 'hanime_mp4_range_proxy.dart';
 import 'hls_cache_proxy.dart';
-import 'pornhub_auth_service.dart';
 import 'preload_service.dart';
 
 class PlayerService {
@@ -24,7 +22,10 @@ class PlayerService {
 
   /// Android playback uses Media3's shared on-the-fly disk cache. The Dart
   /// loopback download proxies remain available on other platforms.
-  bool get usesNativeMediaCache => Platform.isAndroid;
+  /// 极速加速开启时启用本地 6 线程并发代理（HLS 6 并发切片 / MP4 6 并发 Range）突破单连接限速；
+  /// 关闭极速开关时回退 Android 原生 Media3 直连缓存。
+  bool get usesNativeMediaCache =>
+      Platform.isAndroid && !HlsCacheProxy.instance.isFullSpeedEnabled.value;
 
   VideoPlayerController? _preloadedController;
   Completer<void>? _preloadedOwnershipEnded;
@@ -37,7 +38,10 @@ class PlayerService {
   VideoItem? get currentOpeningItem => _preloadedItem;
 
   Future<void> init() async {
-    await HlsCacheProxy.instance.init();
+    await Future.wait<void>(<Future<void>>[
+      HlsCacheProxy.instance.init(),
+      HanimeMp4RangeProxy.instance.init(),
+    ]);
     PreloadService.instance.onHanimeStreamResolved = (item, streamUrl) {
       unawaited(preOpen(item.copyWith(hlsUrl: streamUrl)));
     };
@@ -150,16 +154,7 @@ class PlayerService {
       'Referer': _resolveRefererForHost(host, referer),
     };
     if (host.contains('phncdn') || host.contains('pornhub')) {
-      var cookie = 'age_verified=1; platform=pc';
-      try {
-        if (Get.isRegistered<PornHubAuthService>()) {
-          final userCookie = PornHubAuthService.to.cookieHeader;
-          if (userCookie.isNotEmpty) {
-            cookie = 'age_verified=1; platform=pc; $userCookie';
-          }
-        }
-      } catch (_) {}
-      headers['Cookie'] = cookie;
+      headers['Cookie'] = 'age_verified=1; platform=pc';
     }
 
     final options = VideoPlayerOptions(
@@ -192,8 +187,8 @@ class PlayerService {
 
     final isHanimeMp4 =
         item != null &&
-        (item.detailUrl ?? '').contains('hanime1.me/watch') &&
-        HanimeMp4RangeProxy.isMp4Url(effectivePlayUrl);
+        HanimeMp4RangeProxy.isMp4Url(effectivePlayUrl) &&
+        HanimeMp4RangeProxy.instance.port > 0;
 
     if (!isHanimeMp4) {
       // Give bandwidth back to the active HLS player and stop any Hanime

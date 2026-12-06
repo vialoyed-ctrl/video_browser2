@@ -6,6 +6,9 @@
 /// 4. 监听关注变动实时自动刷新。
 library;
 
+import 'dart:async';
+import '../../services/disk_swr_cache.dart';
+
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -88,10 +91,24 @@ class FeedController extends GetxController {
 
   List<String> get subscriptions => _userSvc.latestSubscriptions;
 
-  /// 切换筛选的 UP 主
+  String _snapKey(String author) => 'site91_feed_$author';
+
   void selectAuthor(String author) {
     if (selectedAuthor.value == author) return;
     selectedAuthor.value = author;
+    final mem = DiskJsonSnapshotCache.instance.peekMemory(_snapKey(author));
+    if (mem != null && mem['items'] is List && (mem['items'] as List).isNotEmpty) {
+      final cached = (mem['items'] as List)
+          .whereType<Map>()
+          .map((e) => DiskJsonSnapshotCache.decodeCompactVideo(Map<String, dynamic>.from(e)))
+          .toList(growable: false);
+      displayVideos.assignAll(cached.take(pageSize));
+      totalCount.value = cached.length;
+      totalPages.value = max(1, (cached.length / pageSize).ceil());
+      currentPage.value = 1;
+    } else {
+      displayVideos.clear();
+    }
     loadData(reset: true);
   }
 
@@ -120,21 +137,44 @@ class FeedController extends GetxController {
       _authorFetchedPages.clear();
     }
 
-    isLoading.value = true;
+    final currentTargetAuthor = selectedAuthor.value;
+    final sKey = _snapKey(currentTargetAuthor);
+    var oldIds = displayVideos.map((e) => e.id).toList(growable: false);
+    if (reset && displayVideos.isEmpty) {
+      final snap = await DiskJsonSnapshotCache.instance.readJson(sKey);
+      if (!isClosed && request == _request && snap != null && snap['items'] is List) {
+        final cached = (snap['items'] as List)
+            .whereType<Map>()
+            .map((e) => DiskJsonSnapshotCache.decodeCompactVideo(Map<String, dynamic>.from(e)))
+            .toList(growable: false);
+        if (cached.isNotEmpty) {
+          displayVideos.assignAll(cached.take(pageSize));
+          totalCount.value = cached.length;
+          totalPages.value = max(1, (cached.length / pageSize).ceil());
+          oldIds = cached.map((e) => e.id).toList(growable: false);
+        }
+      }
+    }
+    isLoading.value = displayVideos.isEmpty;
     error.value = null;
 
     try {
-      final currentTargetAuthor = selectedAuthor.value;
       if (currentTargetAuthor != 'ALL') {
-        // 单个 UP 主作品模式
         await _fetchSingleAuthorMore(currentTargetAuthor, request);
       } else {
-        // 全部关注 UP 主聚合流模式
         await _fetchAggregatedMore(request);
       }
-
       if (isClosed || request != _request) return;
-      _updateDisplayPage();
+      if (_aggregatedPool.isNotEmpty) {
+        final added = DiskJsonSnapshotCache.countAdded(oldIds, _aggregatedPool.map((e) => e.id));
+        unawaited(DiskJsonSnapshotCache.instance.writeJson(sKey, {
+          'items': _aggregatedPool.take(48).map(DiskJsonSnapshotCache.encodeCompactVideo).toList(growable: false),
+        }));
+        _updateDisplayPage();
+        if (oldIds.isNotEmpty) DiskJsonSnapshotCache.notifyUpdated(added);
+      } else if (displayVideos.isEmpty) {
+        _updateDisplayPage();
+      }
     } catch (e, stack) {
       if (isClosed || request != _request) return;
       AppLogger.e('FeedController', '加载动态视频失败: $e', e, stack);
@@ -323,15 +363,28 @@ class FeedController extends GetxController {
   }
 
   Future<List<VideoItem>> _fetchAuthorPage(String author, int page) async {
+    final clean = author.trim();
+    if (clean.isEmpty) return const <VideoItem>[];
     try {
       final res = await _source.search(
-        query: SearchQuery(keyword: author, searchType: SearchType.authorId),
+        query: SearchQuery(keyword: clean, searchType: SearchType.authorId),
         page: page,
         pageSize: pageSize,
       );
-      return res.items;
+      if (res.items.isNotEmpty || page > 1) return res.items;
+      final kwRes = await _source.search(
+        query: SearchQuery(keyword: clean, searchType: SearchType.videoName),
+        page: page,
+        pageSize: pageSize,
+      );
+      if (kwRes.items.isEmpty) return const <VideoItem>[];
+      final lower = clean.toLowerCase();
+      final exact = kwRes.items
+          .where((v) => v.author.trim().toLowerCase() == lower || v.author.toLowerCase().contains(lower))
+          .toList(growable: false);
+      return exact.isNotEmpty ? exact : kwRes.items;
     } catch (e) {
-      AppLogger.w('FeedController', '拉取作者 [$author] 第 $page 页失败: $e');
+      AppLogger.w('FeedController', '拉取作者 [$clean] 第 $page 页失败: $e');
       return const <VideoItem>[];
     }
   }

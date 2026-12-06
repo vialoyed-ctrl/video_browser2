@@ -2,6 +2,8 @@
 library;
 
 import 'package:flutter/widgets.dart';
+import '../../services/disk_swr_cache.dart';
+import 'dart:async';
 import 'package:get/get.dart';
 
 import '../../core/paging/paged_list_state.dart';
@@ -44,19 +46,32 @@ class HomeController extends GetxController {
       site91mdCategoriesError.value = null;
       return;
     }
-    loadingSite91mdCategories.value = true;
+    const catKey = 'site91md_categories_v1';
+    if (site91mdCategories.isEmpty) {
+      final snap = await DiskJsonSnapshotCache.instance.readJson(catKey);
+      if (generation == _navigationGeneration && snap != null && snap['cats'] is List) {
+        final cached = (snap['cats'] as List)
+            .whereType<Map>()
+            .map((m) => VideoCategory(id: (m['id'] ?? '').toString(), name: (m['n'] ?? '').toString(), path: (m['p'] ?? '').toString()))
+            .where((c) => c.id.isNotEmpty)
+            .toList(growable: false);
+        if (cached.isNotEmpty) site91mdCategories.assignAll(cached);
+      }
+    }
+    loadingSite91mdCategories.value = site91mdCategories.isEmpty;
     site91mdCategoriesError.value = null;
     try {
       await source.fetchCategories(refresh: refresh);
-      if (generation != _navigationGeneration ||
-          !identical(source, _source.value)) {
-        return;
+      if (generation != _navigationGeneration || !identical(source, _source.value)) return;
+      final fresh = source.categoriesForChannel(ChannelType.video);
+      site91mdCategories.assignAll(fresh);
+      if (fresh.isNotEmpty) {
+        unawaited(DiskJsonSnapshotCache.instance.writeJson(catKey, {
+          'cats': fresh.map((c) => {'id': c.id, 'n': c.name, 'p': c.path}).toList(growable: false),
+        }));
       }
-      site91mdCategories.assignAll(
-        source.categoriesForChannel(ChannelType.video),
-      );
     } catch (e) {
-      if (generation == _navigationGeneration) {
+      if (generation == _navigationGeneration && site91mdCategories.isEmpty) {
         site91mdCategoriesError.value = '栏目加载失败：$e';
       }
     } finally {
@@ -170,9 +185,22 @@ class HomeController extends GetxController {
   }
 
   /// 切换大频道（可传入具体分类，若未传则使用默认分类）
+  String _homeSnapKey() =>
+      'home_${_source.value.id}_${currentChannel.value.name}_${currentCategory.value?.path ?? ''}';
+
   void switchChannel(ChannelType channel, [VideoCategory? category]) {
     currentChannel.value = channel;
     currentCategory.value = category ?? defaultCategoryFor(channel);
+    final mem = DiskJsonSnapshotCache.instance.peekMemory(_homeSnapKey());
+    if (mem != null && mem['items'] is List && (mem['items'] as List).isNotEmpty) {
+      final cached = (mem['items'] as List)
+          .whereType<Map>()
+          .map((e) => DiskJsonSnapshotCache.decodeCompactVideo(Map<String, dynamic>.from(e)))
+          .toList(growable: false);
+      videos.assignAll(cached);
+    } else {
+      videos.clear();
+    }
     loadFirstPage(supersede: true);
   }
 
@@ -180,6 +208,16 @@ class HomeController extends GetxController {
   void selectCategory(VideoCategory category) {
     if (currentCategory.value?.id == category.id) return;
     currentCategory.value = category;
+    final mem = DiskJsonSnapshotCache.instance.peekMemory(_homeSnapKey());
+    if (mem != null && mem['items'] is List && (mem['items'] as List).isNotEmpty) {
+      final cached = (mem['items'] as List)
+          .whereType<Map>()
+          .map((e) => DiskJsonSnapshotCache.decodeCompactVideo(Map<String, dynamic>.from(e)))
+          .toList(growable: false);
+      videos.assignAll(cached);
+    } else {
+      videos.clear();
+    }
     loadFirstPage(supersede: true);
   }
 
@@ -191,8 +229,21 @@ class HomeController extends GetxController {
     final channel = currentChannel.value;
     final categoryPath = currentCategory.value?.path;
     _inFlight = true;
+    final snapKey = page == 1 ? _homeSnapKey() : null;
+    if (snapKey != null && videos.isEmpty) {
+      final snap = await DiskJsonSnapshotCache.instance.readJson(snapKey);
+      if (!isClosed && paging.isCurrent(generation) && snap != null && snap['items'] is List) {
+        final cached = (snap['items'] as List)
+            .whereType<Map>()
+            .map((e) => DiskJsonSnapshotCache.decodeCompactVideo(Map<String, dynamic>.from(e)))
+            .toList(growable: false);
+        if (cached.isNotEmpty) {
+          videos.assignAll(cached);
+        }
+      }
+    }
     loadingMore.value = false;
-    loadingFirst.value = true;
+    loadingFirst.value = videos.isEmpty;
     error.value = null;
     loadMoreError.value = null;
     _failedJumpPage = null;
@@ -211,6 +262,11 @@ class HomeController extends GetxController {
       final newItems = result.items
           .where((v) => _seenVideoIds.add(v.id))
           .toList();
+      if (snapKey != null && newItems.isNotEmpty) {
+        unawaited(DiskJsonSnapshotCache.instance.writeJson(snapKey, {
+          'items': newItems.take(36).map(DiskJsonSnapshotCache.encodeCompactVideo).toList(growable: false),
+        }));
+      }
       videos.assignAll(newItems);
       _schedulePreload(newItems, isNewPage: true, generation: generation);
       _page = page;

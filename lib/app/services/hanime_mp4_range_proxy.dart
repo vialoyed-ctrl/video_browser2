@@ -25,10 +25,11 @@ class HanimeMp4RangeProxy {
   // Larger MP4 ranges reduce request/seek churn and give list preloads a more
   // useful head buffer. Android Media3 uses the same value for its progressive
   // preload window, so 1 configured block now means 2 MiB instead of 512 KiB.
-  static const int chunkSize = 2 * 1024 * 1024;
+  static const int chunkSize = 1024 * 1024;
   static const int prefetchConcurrency = 6;
   static const int _maxConcurrentDownloads = 6;
-  static const int _maxConcurrentPrefetches = 4;
+  static const int _maxConcurrentPrefetches = 6;
+  void Function(String videoId, double fraction)? onProgressUpdate;
   static final RegExp _byteRangeRe = RegExp(r'^bytes=(\d*)-(\d*)$');
   int _maxCacheBytesPerVideo = 250 * 1024 * 1024;
   int _maxCacheBytesTotal = 500 * 1024 * 1024;
@@ -187,26 +188,28 @@ class HanimeMp4RangeProxy {
   /// Warm the first byte range immediately, then keep a short playback window
   /// ahead and fill the rest of the file in the background when it fits the
   /// configured per-video cache budget.
-  Future<void> prefetchInitial({
+  Future<bool> prefetchInitial({
     required String videoId,
     required String url,
     required String referer,
     bool firstChunkOnly = false,
   }) async {
-    if (!_prefetchEnabled || !isMp4Url(url)) return;
+    if (!_prefetchEnabled || !isMp4Url(url)) return false;
     await init();
-    if (port == 0) return;
+    if (port == 0) return false;
     try {
       final state = await _stateFor(videoId, url, referer);
       _prioritizeWindow(state, 0);
       final ready = await _ensureChunk(state, 0, prefetch: firstChunkOnly);
-      if (!ready) return;
+      if (!ready) return false;
       if (!firstChunkOnly) {
         _scheduleAhead(state, 1);
         unawaited(_cacheRemainingChunks(state, 1));
       }
+      return true;
     } catch (error) {
       AppLogger.w('HanimeMp4Range', '首段预热失败: $error');
+      return false;
     }
   }
 
@@ -253,7 +256,7 @@ class HanimeMp4RangeProxy {
     final state = _states.putIfAbsent(
       key,
       () =>
-          _Mp4State(key: key, url: url, referer: referer, directory: directory),
+          _Mp4State(key: key, videoId: videoId, url: url, referer: referer, directory: directory),
     );
     state.lastAccessAt = DateTime.now();
     return state;
@@ -362,7 +365,12 @@ class HanimeMp4RangeProxy {
       }
       await request.response.close();
       unawaited(_pruneCache(state));
-      if (_prefetchEnabled) _scheduleAhead(state, lastIndex + 1);
+      if (_prefetchEnabled) {
+        _scheduleAhead(state, lastIndex + 1);
+        if (state.wholeCacheTask == null) {
+          unawaited(_cacheRemainingChunks(state, 1));
+        }
+      }
     } catch (error) {
       try {
         request.response.statusCode = HttpStatus.badGateway;
@@ -407,6 +415,7 @@ class HanimeMp4RangeProxy {
           state.inFlight.remove(index);
           state.transfers.remove(index);
         }
+        _notifyProgress(state);
         if (prefetch) unawaited(_pruneCache(state));
       }
     }());
@@ -563,7 +572,6 @@ class HanimeMp4RangeProxy {
           if (generation != state.wholeCacheGeneration || !_prefetchEnabled) {
             return;
           }
-          await Future<void>.delayed(const Duration(milliseconds: 250));
           final retried = await _ensureChunk(
             state,
             index,
@@ -748,6 +756,20 @@ class HanimeMp4RangeProxy {
             }),
       );
     }
+  }
+
+  void _notifyProgress(_Mp4State state) {
+    final cb = onProgressUpdate;
+    final total = state.totalLength;
+    if (cb == null || total == null || total <= 0) return;
+    var contiguous = 0;
+    final totalChunks = (total + chunkSize - 1) ~/ chunkSize;
+    while (contiguous < totalChunks &&
+        state.diskTouchAt.containsKey(contiguous)) {
+      contiguous++;
+    }
+    final cachedBytes = math.min(contiguous * chunkSize, total);
+    cb(state.videoId, (cachedBytes / total).clamp(0.0, 1.0));
   }
 
   Future<void> _pruneCache(_Mp4State state) {
@@ -1005,12 +1027,14 @@ class _ContentRange {
 class _Mp4State {
   _Mp4State({
     required this.key,
+    required this.videoId,
     required this.url,
     required this.referer,
     required this.directory,
   });
 
   final String key;
+  final String videoId;
   final String url;
   final String referer;
   final Directory directory;

@@ -7,6 +7,7 @@ library;
 import '../../../widgets/retained_page_sliver.dart';
 
 import 'package:flutter/material.dart';
+import '../../../shared/widgets/sliding_sub_viewport.dart';
 import 'package:flutter/rendering.dart';
 import 'package:get/get.dart';
 
@@ -70,13 +71,32 @@ class _PornHubVideoListTabState extends State<PornHubVideoListTab> {
   }
 
   @override
-  Widget build(BuildContext context) => widget.showSortBar
-      ? Obx(() => _buildPath(context, _ctrl.hotPathSelected.value))
-      : _buildPath(context, widget.path);
+  Widget build(BuildContext context) {
+    if (!widget.showSortBar) return _buildPath(context, widget.path);
+    return Column(
+      children: [
+        _buildSortBar(context),
+        Expanded(
+          child: Obx(() {
+            final cats = PornHubController.sortCategories;
+            final curPath = _ctrl.hotPathSelected.value;
+            final curIdx = cats.indexWhere((c) => c.path == curPath);
+            final safeIdx = curIdx < 0 ? 0 : curIdx;
+            return NestedSwipePageView(
+              itemCount: cats.length,
+              currentIndex: safeIdx,
+              onIndexChanged: (i) => _ctrl.selectHotSort(cats[i]),
+              itemBuilder: (ctx, pageIdx) =>
+                  _buildPath(ctx, cats[pageIdx].path, useMainScroll: pageIdx == safeIdx),
+            );
+          }),
+        ),
+      ],
+    );
+  }
 
-  Widget _buildPath(BuildContext context, String path) {
+  Widget _buildPath(BuildContext context, String path, {bool useMainScroll = true}) {
     final state = _ctrl.stateOf(path);
-    // Reuse this widget while only the empty/loading/error branch changes.
     final grid = _PornHubRetainedGrid(
       controller: _ctrl,
       state: state,
@@ -85,14 +105,12 @@ class _PornHubVideoListTabState extends State<PornHubVideoListTab> {
     return RefreshIndicator(
       onRefresh: () => _ctrl.loadList(path, forceRefresh: true),
       child: CustomScrollView(
-        controller: _scroll,
+        controller: useMainScroll ? _scroll : null,
         scrollCacheExtent: const ScrollCacheExtent.pixels(300),
         physics: const AlwaysScrollableScrollPhysics(
           parent: BouncingScrollPhysics(),
         ),
         slivers: <Widget>[
-          if (widget.showSortBar)
-            SliverToBoxAdapter(child: _buildSortBar(context)),
           Obx(() {
             if (state.items.isEmpty) {
               if (state.isLoading.value) {

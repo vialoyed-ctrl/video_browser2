@@ -16,7 +16,9 @@ import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.source.MediaSource;
+import java.util.Locale;
 import java.util.Map;
 
 final class HttpVideoAsset extends VideoAsset {
@@ -57,10 +59,40 @@ final class HttpVideoAsset extends VideoAsset {
     return builder.build();
   }
 
+  @OptIn(markerClass = UnstableApi.class)
   @NonNull
   @Override
   public MediaSource.Factory getMediaSourceFactory(@NonNull Context context) {
-    return getMediaSourceFactory(context, new DefaultHttpDataSource.Factory());
+    DataSource.Factory httpFactory = SharedOkHttpClient.createFactory(httpHeaders, userAgent);
+    DataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(context, httpFactory);
+    if (!isLoopbackStream()) {
+      dataSourceFactory = Media3PlaybackCache.wrap(context, dataSourceFactory);
+    }
+    if (isHlsStream()) {
+      return new HlsMediaSource.Factory(dataSourceFactory).setAllowChunklessPreparation(true);
+    }
+    return new DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory);
+  }
+
+  private boolean isHlsStream() {
+    if (streamingFormat == StreamingFormat.HTTP_LIVE) {
+      return true;
+    }
+    if (assetUrl == null) {
+      return false;
+    }
+    String lower = assetUrl.toLowerCase(Locale.US);
+    return lower.contains(".m3u8");
+  }
+
+  private boolean isLoopbackStream() {
+    if (assetUrl == null) {
+      return false;
+    }
+    String lower = assetUrl.toLowerCase(Locale.US);
+    return lower.startsWith("http://127.0.0.1:")
+        || lower.startsWith("http://localhost:")
+        || lower.startsWith("http://[::1]:");
   }
 
   /**

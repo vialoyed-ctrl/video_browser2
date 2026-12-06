@@ -199,18 +199,7 @@ class _Hanime1StudioGridSliver extends StatelessWidget {
                                 color: context.cTextFaint,
                                 size: 34,
                               )
-                            : CachedNetworkImage(
-                                imageUrl: item.thumbnailUrl!,
-                                fit: BoxFit.contain,
-                                placeholder: (_, _) => ColoredBox(
-                                  color: context.cImagePlaceholder,
-                                ),
-                                errorWidget: (_, _, _) => Icon(
-                                  Icons.business,
-                                  color: context.cTextFaint,
-                                  size: 34,
-                                ),
-                              ),
+                            : CachedNetworkImage(key: ValueKey(item.thumbnailUrl!), imageUrl: item.thumbnailUrl!, memCacheWidth: 240, fit: BoxFit.contain, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black)),
                       ),
                     ),
                   ),

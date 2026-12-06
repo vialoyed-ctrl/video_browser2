@@ -22,6 +22,7 @@ import '../../../widgets/adaptive_card_grid.dart';
 import '../../../data/models/pornhub_models.dart';
 import '../../../services/pornhub_auth_service.dart';
 import '../widgets/pornhub_playlist_card.dart';
+import '../pornhub_controller.dart';
 import '../../../data/models/video_item.dart';
 import '../../../data/sources/pornhub_source.dart';
 import '../../../data/sources/video_source.dart';
@@ -30,7 +31,6 @@ import '../../../widgets/app_toast.dart';
 import '../../../widgets/bili_video_card.dart';
 import '../widgets/pornhub_actions.dart';
 import 'pornhub_browse_page.dart';
-import '../pornhub_controller.dart';
 
 class PornHubVideoInfoPanel extends StatefulWidget {
   const PornHubVideoInfoPanel({
@@ -68,10 +68,12 @@ class _PornHubVideoInfoPanelState extends State<PornHubVideoInfoPanel> {
   /// 最爱态（本地）：详情页没有直出「当前是否已最爱」的可靠标记，
   /// 先按未最爱渲染，操作成功后按返回值更新，供「再点一次取消」。
   bool _favActive = false;
+  bool _favStateKnown = false;
   bool _favBusy = false;
   bool _addBusy = false;
   bool _subBusy = false;
   bool _subscribed = false;
+  bool _subStateKnown = false;
   int _extraRequest = 0;
   Worker? _accountWorker;
 
@@ -96,6 +98,8 @@ class _PornHubVideoInfoPanelState extends State<PornHubVideoInfoPanel> {
             _extra = null;
             _favActive = false;
             _subscribed = false;
+            _favStateKnown = false;
+            _subStateKnown = false;
             _favBusy = false;
             _subBusy = false;
             _addBusy = false;
@@ -128,6 +132,8 @@ class _PornHubVideoInfoPanelState extends State<PornHubVideoInfoPanel> {
       _tab = 0;
       _favActive = false;
       _subscribed = false;
+      _favStateKnown = false;
+      _subStateKnown = false;
       _subBusy = false;
       _favBusy = false;
       _addBusy = false;
@@ -167,11 +173,10 @@ class _PornHubVideoInfoPanelState extends State<PornHubVideoInfoPanel> {
       if (!mounted || request != _extraRequest) return;
       setState(() {
         _extra = extra;
-        _favActive = extra.isFavourite;
-        _subscribed = extra.isSubscribed;
+        _favStateKnown = false;
+        _subStateKnown = false;
         _loading = false;
       });
-      if (_tab == 3) unawaited(_sortPlaylists());
     } catch (e) {
       if (!mounted || request != _extraRequest) return;
       setState(() {
@@ -184,126 +189,89 @@ class _PornHubVideoInfoPanelState extends State<PornHubVideoInfoPanel> {
   // ------------------------------------------------------------ 动作：最爱 / 添加
 
   Future<void> _toggleFavourite() async {
-    if (_favBusy) return;
-    final request = _extraRequest;
-    final currentVideoId = widget.video.id;
     final source = _source;
-    final extra = _extra;
-    if (source == null || extra == null) {
-      AppToast.show('详情尚未加载完成，请稍候');
-      return;
-    }
+    if (_favBusy || source == null || _extra == null) return;
     if (!source.isLoggedIn) {
       AppToast.show('请先登录 PornHub');
       return;
     }
-    if (extra.videoId.isEmpty || extra.token.isEmpty) {
-      AppToast.show('缺少操作参数，请重进详情页');
-      return;
-    }
+    final videoId = widget.video.id;
+    final request = _extraRequest;
+    final stamp = source.accountStamp;
     setState(() => _favBusy = true);
     try {
-      final res = await source.setFavourite(
-        videoId: extra.videoId,
-        token: extra.token,
-        favouriteUrl: extra.favouriteUrl,
-        remove: _favActive,
+      final account = await source.fetchAccountDetailExtra(videoId);
+      if (!mounted || request != _extraRequest || stamp != source.accountStamp) return;
+      final result = await source.setFavourite(
+        videoId: account.videoId,
+        token: account.token,
+        favouriteUrl: account.favouriteUrl,
+        remove: account.isFavourite,
       );
-      if (!mounted ||
-          widget.video.id != currentVideoId ||
-          request != _extraRequest) {
-        return;
+      if (!mounted || request != _extraRequest || stamp != source.accountStamp) return;
+      if (result.ok) {
+        setState(() {
+          _favActive = result.active;
+          _favStateKnown = true;
+        });
       }
-      if (res.ok) {
-        setState(() => _favActive = res.active);
-        if (Get.isRegistered<PornHubController>()) {
-          PornHubController.to.loadFavorites();
-        }
-        AppToast.show(res.message);
-      } else {
-        AppToast.show(res.message);
-      }
-    } catch (e) {
-      // 写操作必须把异常反馈到 UI，不能静默吞掉。
-      if (mounted) AppToast.show('操作失败：$e');
+      AppToast.show(result.message);
+    } catch (_) {
+      if (mounted) AppToast.show('收藏操作失败，请重试');
     } finally {
-      if (mounted &&
-          widget.video.id == currentVideoId &&
-          request == _extraRequest) {
-        setState(() => _favBusy = false);
-      }
+      if (mounted && request == _extraRequest) setState(() => _favBusy = false);
     }
   }
 
   Future<void> _addToPlaylist() async {
-    if (_addBusy) return;
-    final request = _extraRequest;
-    final currentVideoId = widget.video.id;
     final source = _source;
-    final extra = _extra;
-    if (source == null || extra == null) {
-      AppToast.show('详情尚未加载完成，请稍候');
-      return;
-    }
+    if (_addBusy || source == null || _extra == null) return;
     if (!source.isLoggedIn) {
       AppToast.show('请先登录 PornHub');
       return;
     }
-    if (extra.videoId.isEmpty || extra.token.isEmpty) {
-      AppToast.show('缺少片单参数，请重进详情页');
-      return;
-    }
-
+    final videoId = widget.video.id;
+    final request = _extraRequest;
+    final stamp = source.accountStamp;
     setState(() => _addBusy = true);
-    List<PornHubPlaylist> playlists;
     try {
-      // 只能添加到自己创建的片单，收藏别人的片单不代表有编辑权限。
-      playlists = await source.fetchPublicPlaylists();
-    } catch (e) {
-      if (mounted && request == _extraRequest) {
-        setState(() => _addBusy = false);
-        AppToast.show('片单加载失败：$e');
+      final playlists = await source.fetchPublicPlaylists();
+      if (!mounted || request != _extraRequest || stamp != source.accountStamp) return;
+      if (playlists.isEmpty) {
+        AppToast.show('你还没有可用的片单');
+        return;
       }
-      return;
-    }
-    if (!mounted || request != _extraRequest) return;
-    setState(() => _addBusy = false);
-
-    if (playlists.isEmpty) {
-      AppToast.show('你还没有可用的片单');
-      return;
-    }
-
-    final selected = await showModalBottomSheet<PornHubPlaylist>(
-      context: context,
-      isScrollControlled: true,
-      constraints: const BoxConstraints(maxWidth: 640),
-      builder: (ctx) => _PlaylistPickerSheet(playlists: playlists),
-    );
-    if (selected == null ||
-        widget.video.id != currentVideoId ||
-        request != _extraRequest) {
-      return;
-    }
-    if (!mounted || request != _extraRequest) return;
-
-    setState(() => _addBusy = true);
-    try {
-      final res = await source.addVideoToPlaylist(
-        pid: selected.id,
-        vid: extra.videoId,
-        token: extra.token,
+      final selected = await showModalBottomSheet<PornHubPlaylist>(
+        context: context,
+        builder: (context) => SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              for (final playlist in playlists)
+                ListTile(
+                  title: Text(playlist.title),
+                  subtitle: Text('${playlist.videoCount} 个视频'),
+                  onTap: () => Navigator.pop(context, playlist),
+                ),
+            ],
+          ),
+        ),
       );
-      if (!mounted || request != _extraRequest) return;
-      AppToast.show(res.ok ? '已添加到「${selected.title}」' : res.message);
-    } catch (e) {
-      if (mounted) AppToast.show('添加失败：$e');
+      if (selected == null || !mounted || request != _extraRequest ||
+          stamp != source.accountStamp) return;
+      final account = await source.fetchAccountDetailExtra(videoId);
+      if (!mounted || request != _extraRequest || stamp != source.accountStamp) return;
+      final result = await source.addVideoToPlaylist(
+        pid: selected.id,
+        vid: account.videoId,
+        token: account.token,
+      );
+      if (!mounted || request != _extraRequest || stamp != source.accountStamp) return;
+      AppToast.show(result.message);
+    } catch (_) {
+      if (mounted) AppToast.show('添加片单失败，请重试');
     } finally {
-      if (mounted &&
-          widget.video.id == currentVideoId &&
-          request == _extraRequest) {
-        setState(() => _addBusy = false);
-      }
+      if (mounted && request == _extraRequest) setState(() => _addBusy = false);
     }
   }
 
@@ -327,22 +295,44 @@ class _PornHubVideoInfoPanelState extends State<PornHubVideoInfoPanel> {
   }
 
   Future<void> _toggleSubscription() async {
-    final request = _extraRequest;
     final source = _source;
-    final extra = _extra;
-    if (_subBusy || source == null || extra == null) return;
-    final id = widget.video.id;
-    final action = _subscribed ? extra.unsubscribeUrl : extra.subscribeUrl;
+    if (_subBusy || source == null || _extra == null) return;
+    if (!source.isLoggedIn) {
+      AppToast.show('请先登录 PornHub');
+      return;
+    }
+    final videoId = widget.video.id;
+    final request = _extraRequest;
+    final stamp = source.accountStamp;
     setState(() => _subBusy = true);
-    final result = await source.setCreatorSubscription(action);
-    if (!mounted || widget.video.id != id || request != _extraRequest) return;
-    setState(() {
-      _subBusy = false;
-      if (result.ok) _subscribed = !_subscribed;
-    });
-    AppToast.show(result.message);
-    if (result.ok && Get.isRegistered<PornHubController>()) {
-      await PornHubController.to.loadSubscriptions();
+    try {
+      final account = await source.fetchAccountDetailExtra(videoId);
+      if (!mounted || request != _extraRequest || stamp != source.accountStamp) return;
+      final action = account.isSubscribed ? account.unsubscribeUrl : account.subscribeUrl;
+      final result = await source.setCreatorSubscription(action);
+      if (!mounted || request != _extraRequest || stamp != source.accountStamp) return;
+      if (result.ok) {
+        setState(() {
+          _subscribed = !account.isSubscribed;
+          _subStateKnown = true;
+        });
+        final path = account.creatorPath;
+        if (path.isNotEmpty && Get.isRegistered<PornHubController>()) {
+          final subscriptions = PornHubController.to.subscriptions;
+          subscriptions.removeWhere((item) => item.path == path);
+          if (!account.isSubscribed) {
+            subscriptions.add(PornHubSubscription(
+              name: widget.video.author,
+              path: path,
+            ));
+          }
+        }
+      }
+      AppToast.show(result.message);
+    } catch (_) {
+      if (mounted) AppToast.show('订阅操作失败，请重试');
+    } finally {
+      if (mounted && request == _extraRequest) setState(() => _subBusy = false);
     }
   }
 
@@ -535,6 +525,8 @@ class _PornHubVideoInfoPanelState extends State<PornHubVideoInfoPanel> {
                 label: Text(
                   _subBusy
                       ? '处理中'
+                      : !_subStateKnown
+                      ? '订阅管理'
                       : _subscribed
                       ? '已订阅'
                       : '订阅',
@@ -571,7 +563,7 @@ class _PornHubVideoInfoPanelState extends State<PornHubVideoInfoPanel> {
         _actionButton(
           theme,
           icon: _favActive ? Icons.star_rounded : Icons.star_outline_rounded,
-          label: _favActive ? '已最爱' : '最爱',
+          label: !_favStateKnown ? '收藏管理' : _favActive ? '已最爱' : '最爱',
           iconColor: _favActive ? theme.colorScheme.primary : null,
           busy: _favBusy,
           onTap: _toggleFavourite,
@@ -701,9 +693,10 @@ class _PornHubVideoInfoPanelState extends State<PornHubVideoInfoPanel> {
       _tabForward = index > _tab;
       _tab = index;
     });
-    if (index == 3) unawaited(_sortPlaylists());
+    // 不再自动批量拉取片单详情页排序，保持秒开且不抢播放带宽。
   }
 
+  // ignore: unused_element
   Future<void> _sortPlaylists() async {
     final request = _extraRequest;
     final id = widget.video.id, extra = _extra, source = _source;
@@ -990,70 +983,6 @@ class _PornHubVideoInfoPanelState extends State<PornHubVideoInfoPanel> {
         onTap: () => _openLink(
           PornHubLinkItem(name: playlists[i].title, path: playlists[i].url),
         ),
-      ),
-    );
-  }
-}
-
-/// 「我的片单」选择弹窗。选中后返回该片单。
-class _PlaylistPickerSheet extends StatelessWidget {
-  const _PlaylistPickerSheet({required this.playlists});
-
-  final List<PornHubPlaylist> playlists;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-            child: Row(
-              children: <Widget>[
-                const Text(
-                  '添加到片单',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                ),
-                const Spacer(),
-                Text(
-                  '${playlists.length} 个',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: theme.colorScheme.outline,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const Divider(height: 1),
-          Flexible(
-            child: ListView.builder(
-              shrinkWrap: true,
-              itemCount: playlists.length,
-              itemBuilder: (context, index) {
-                final p = playlists[index];
-                return ListTile(
-                  leading: CircleAvatar(
-                    backgroundColor: theme.colorScheme.primaryContainer,
-                    child: Icon(
-                      Icons.playlist_play_rounded,
-                      color: theme.colorScheme.primary,
-                    ),
-                  ),
-                  title: Text(
-                    p.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  subtitle: Text('${p.videoCount} 个视频'),
-                  onTap: () => Navigator.of(context).pop(p),
-                );
-              },
-            ),
-          ),
-        ],
       ),
     );
   }

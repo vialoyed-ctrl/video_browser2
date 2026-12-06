@@ -1,9 +1,13 @@
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:video_browser/app/data/sources/pornhub_source.dart';
+import 'package:video_browser/app/modules/pornhub/widgets/pornhub_video_grid.dart';
 import 'package:video_browser/app/services/background_decode_transformer.dart';
+import 'package:video_browser/app/services/pornhub_verification_session.dart';
 
 class _CountingAdapter implements HttpClientAdapter {
   _CountingAdapter(this.statusCode);
@@ -125,8 +129,111 @@ class _HtmlAdapter implements HttpClientAdapter {
   void close({bool force = false}) {}
 }
 
+class _VerificationSession extends PornHubVerificationSession {
+  int calls = 0;
+
+  @override
+  Future<bool> canUseForGuest(Uri uri) async => true;
+
+  @override
+  Future<String?> read(Uri uri) async => null;
+
+  @override
+  Future<String?> verify(Uri uri, String userAgent) async {
+    calls++;
+    return 'KEY=3*7:4:5:1';
+  }
+}
+
+class _VerificationAdapter implements HttpClientAdapter {
+  _VerificationAdapter({this.challengeStatus = 200});
+
+  final int challengeStatus;
+  final seenCookies = <String>[];
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    final cookie = options.headers['Cookie'] as String? ?? '';
+    seenCookies.add(cookie);
+    return ResponseBody.fromString(
+      cookie.contains('KEY=3*7:4:5:1')
+          ? '<ul><li data-video-vkey="fixture"><a href="/view_video.php?viewkey=fixture" title="Fixture"><img src="https://example.com/a.jpg"></a></li></ul>'
+          : '<script>/* leastFactor document.cookie */</script>',
+      cookie.contains('KEY=3*7:4:5:1') ? 200 : challengeStatus,
+      headers: {Headers.contentTypeHeader: ['text/html; charset=utf-8']},
+    );
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('verification cookie is merged and the same request is retried', () async {
+    final session = _VerificationSession();
+    final adapter = _VerificationAdapter();
+    final source = PornHubSource(
+      dio: Dio()..httpClientAdapter = adapter,
+      verificationSession: session,
+    );
+
+    final page = await source.fetchCreatorVideos('/model/fixture');
+
+    expect(page.items, isNotEmpty);
+    expect(session.calls, 1);
+    expect(adapter.seenCookies, hasLength(2));
+    expect(adapter.seenCookies.last, contains('age_verified=1'));
+    expect(adapter.seenCookies.last, contains('KEY=3*7:4:5:1'));
+    expect(
+      PornHubVerificationSession.merge('session=keep; KEY=old', 'KEY=3*7:4:5:1'),
+      'session=keep; KEY=3*7:4:5:1',
+    );
+    expect(
+      PornHubVerificationSession.verificationCookie(
+        'session=private; KEY=3*7:4:5:1',
+      ),
+      'KEY=3*7:4:5:1',
+    );
+  });
+
+  test('guest verification does not use a WebView with other cookies', () async {
+    const channel = MethodChannel('com.example.video_browser/webview_cookies');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'getCookies') {
+        return 'age_verified=1; session=private-account';
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final session = PornHubVerificationSession();
+
+    expect(
+      await session.canUseForGuest(Uri.parse('https://cn.pornhub.com/model/a')),
+      isFalse,
+    );
+  });
+
+  test('handles a challenge delivered with HTTP 403', () async {
+    final session = _VerificationSession();
+    final adapter = _VerificationAdapter(challengeStatus: 403);
+    final source = PornHubSource(
+      dio: Dio()..httpClientAdapter = adapter,
+      verificationSession: session,
+    );
+
+    final page = await source.fetchCreatorVideos('/model/fixture');
+
+    expect(page.items, isNotEmpty);
+    expect(session.calls, 1);
+    expect(adapter.seenCookies, hasLength(2));
+  });
 
   test('creator pagination uses official next links, not nonempty cards', () async {
     const card = '''<ul><li data-video-vkey="page-fixture">
@@ -155,6 +262,48 @@ void main() {
       expect(result.summary, PornHubSource.requestFailureMessage);
     },
   );
+
+  test('classifies site verification separately from later HTTP failures', () async {
+    final dio = Dio();
+    dio.httpClientAdapter = _HtmlAdapter(
+      '<script>/* leastFactor document.cookie */</script>',
+    );
+    final source = PornHubSource(dio: dio);
+
+    final verification = await source.fetchCreatorVideos('/model/challenge');
+    expect(verification.summary, PornHubSource.verificationFailureMessage);
+    expect(verification.hasMore, isTrue);
+
+    dio.httpClientAdapter = _CountingAdapter(403);
+    final forbidden = await source.fetchCreatorVideos('/model/forbidden');
+    expect(forbidden.summary, PornHubSource.forbiddenFailureMessage);
+    expect(forbidden.hasMore, isTrue);
+
+    dio.httpClientAdapter = _CountingAdapter(503);
+    final unavailable = await source.fetchCreatorVideos('/model/unavailable');
+    expect(unavailable.summary, PornHubSource.requestFailureMessage);
+  });
+
+  testWidgets('shows the site recovery action for access errors', (tester) async {
+    for (final (message, showSite) in [
+      (PornHubSource.verificationFailureMessage, true),
+      (PornHubSource.forbiddenFailureMessage, true),
+      (PornHubSource.requestFailureMessage, false),
+    ]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: PornHubErrorBlock(message: message, onRetry: () {}),
+          ),
+        ),
+      );
+      expect(find.text('重试'), findsOneWidget);
+      expect(
+        find.text('打开站点网页'),
+        showSite ? findsOneWidget : findsNothing,
+      );
+    }
+  });
 
   test('HTTP 200 challenge pages are not confirmed empty lists', () async {
     final source = PornHubSource(

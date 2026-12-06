@@ -33,8 +33,9 @@ enum AppPlatform {
 class RootController extends GetxController {
   static RootController get to => Get.find<RootController>();
 
-  /// 91 版面的底部 Tab 索引 (0: 浏览, 1: 我的)
   final RxInt currentIndex = 0.obs;
+  final RxInt site91TabIndex = 0.obs;
+  final RxInt site91mdTabIndex = 0.obs;
 
   /// 当前激活的版面。
   final Rx<AppPlatform> platform = AppPlatform.site91.obs;
@@ -59,16 +60,36 @@ class RootController extends GetxController {
   /// 是否为 TaiAV 独立版面。
   bool get isTaiav => platform.value == AppPlatform.taiav;
 
+  void switchSite91Tab(int index) {
+    final safe = index.clamp(0, 2);
+    site91TabIndex.value = safe;
+    if (is91) currentIndex.value = safe;
+    SmartPreloadService.instance.onContextChanged(AppPlatform.site91, safe);
+  }
+
+  void switchSite91MdTab(int index) {
+    final safe = index.clamp(0, 1);
+    site91mdTabIndex.value = safe;
+    if (is91md) currentIndex.value = safe;
+    SmartPreloadService.instance.onContextChanged(AppPlatform.site91md, safe);
+  }
+
   void switchTab(int index) {
-    if (index < 0 || index > (is91 ? 2 : 1)) return;
-    currentIndex.value = index;
-    SmartPreloadService.instance.onContextChanged(platform.value, index);
+    if (is91) {
+      switchSite91Tab(index);
+    } else if (is91md) {
+      switchSite91MdTab(index);
+    } else {
+      if (index < 0 || index > 1) return;
+      currentIndex.value = index;
+      SmartPreloadService.instance.onContextChanged(platform.value, index);
+    }
   }
 
   int _activeTabFor(AppPlatform target) {
     return switch (target) {
-      AppPlatform.site91 => currentIndex.value.clamp(0, 2),
-      AppPlatform.site91md => currentIndex.value.clamp(0, 1),
+      AppPlatform.site91 => site91TabIndex.value.clamp(0, 2),
+      AppPlatform.site91md => site91mdTabIndex.value.clamp(0, 1),
       AppPlatform.hanime1 => Get.isRegistered<Hanime1Controller>()
           ? Get.find<Hanime1Controller>().currentTabIndex.value
           : 0,
@@ -112,7 +133,11 @@ class RootController extends GetxController {
     SourceRegistry.setActiveSource(source);
     Get.replace<VideoSource>(source);
     PreloadService.instance.cancelBackgroundResolves();
-    currentIndex.value = 0;
+    if (target == AppPlatform.site91) {
+      currentIndex.value = site91TabIndex.value;
+    } else if (target == AppPlatform.site91md) {
+      currentIndex.value = site91mdTabIndex.value;
+    }
 
     // site91 与 site91md 现在各自拥有独立的 tagged HomeController，无需在此切换源。
 

@@ -26,6 +26,7 @@ import '../../../widgets/adaptive_card_grid.dart';
 import 'package:get/get.dart';
 
 import '../../../data/models/pornhub_models.dart';
+import '../../../data/sources/pornhub_source.dart';
 import '../pornhub_controller.dart';
 import 'pornhub_creator_page.dart';
 import '../widgets/pornhub_actions.dart';
@@ -33,7 +34,8 @@ import '../widgets/pornhub_login_form.dart';
 import '../widgets/pornhub_video_grid.dart';
 
 class PornHubSubscriptionsTab extends StatefulWidget {
-  const PornHubSubscriptionsTab({super.key});
+  const PornHubSubscriptionsTab({super.key, this.hideCreatorBar = false});
+  final bool hideCreatorBar;
 
   @override
   State<PornHubSubscriptionsTab> createState() =>
@@ -46,7 +48,12 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
   /// 上方订阅栏是否展开成多行。默认收起（一行横向滑动）。
   bool _expanded = false;
   final ScrollController _feedScroll = ScrollController();
+  final ScrollController _creatorBarScroll = ScrollController();
+  final Map<String, GlobalKey> _chipKeys = <String, GlobalKey>{};
   Worker? _creatorWorker, _feedWorker;
+
+  GlobalKey _chipKeyFor(String key) =>
+      _chipKeys.putIfAbsent(key, GlobalKey.new);
 
   @override
   void initState() {
@@ -60,11 +67,57 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
         });
       },
     );
-    _creatorWorker = ever<String>(_ctrl.selectedCreator, (_) {
+    _creatorWorker = ever<String>(_ctrl.selectedCreator, (key) {
       if (_feedScroll.hasClients) _feedScroll.jumpTo(0);
+      _scrollCreatorChipIntoView(key);
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _ctrl.loadSubscriptions();
+    });
+  }
+
+  void _scrollCreatorChipIntoView(String key) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _expanded) return;
+      final ctx = _chipKeys[key]?.currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.35,
+          duration: const Duration(milliseconds: 240),
+          curve: Curves.easeOutCubic,
+        );
+        return;
+      }
+      if (!_creatorBarScroll.hasClients) return;
+      final subs = _ctrl.subscriptions;
+      final idx = key == PornHubController.allSubs
+          ? 0
+          : (subs.indexWhere((s) => s.path == key) + 1);
+      if (idx < 0) return;
+      const estimatedItemWidth = 108.0;
+      final vp = _creatorBarScroll.position.viewportDimension;
+      final target = (idx * estimatedItemWidth - vp * 0.35).clamp(
+        0.0,
+        _creatorBarScroll.position.maxScrollExtent,
+      );
+      _creatorBarScroll.animateTo(
+        target,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      );
+      Future<void>.delayed(const Duration(milliseconds: 240), () {
+        if (!mounted || _expanded) return;
+        final lateCtx = _chipKeys[key]?.currentContext;
+        if (lateCtx != null && lateCtx.mounted) {
+          Scrollable.ensureVisible(
+            lateCtx,
+            alignment: 0.35,
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+          );
+        }
+      });
     });
   }
 
@@ -73,6 +126,7 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
     _creatorWorker?.dispose();
     _feedWorker?.dispose();
     _feedScroll.dispose();
+    _creatorBarScroll.dispose();
     super.dispose();
   }
 
@@ -97,13 +151,14 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
           !hasFeedOrLoading) {
         return PornHubErrorBlock(
           message: subError,
+          sitePath: '/subscriptions',
           onRetry: () => _ctrl.loadSubscriptions(refresh: true),
         );
       }
 
       return Column(
         children: <Widget>[
-          if (_ctrl.subscriptions.isNotEmpty) ...[
+          if (!widget.hideCreatorBar && _ctrl.subscriptions.isNotEmpty) ...[
             Obx(() => _buildCreatorBar(context)),
             const Divider(height: 1),
           ],
@@ -144,6 +199,7 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
                         style: Theme.of(context).textTheme.titleSmall,
                       )
                     : ListView.separated(
+                        controller: _creatorBarScroll,
                         scrollDirection: Axis.horizontal,
                         padding: const EdgeInsets.symmetric(
                           vertical: 8,
@@ -152,10 +208,15 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
                         itemCount: subs.length + 1,
                         separatorBuilder: (_, _) => const SizedBox(width: 8),
                         itemBuilder: (context, index) => index == 0
-                            ? Obx(() => _buildAllChip(context))
-                            : Obx(
-                                () =>
-                                    _buildCreatorChip(context, subs[index - 1]),
+                            ? KeyedSubtree(
+                                key: _chipKeyFor(PornHubController.allSubs),
+                                child: Obx(() => _buildAllChip(context)),
+                              )
+                            : KeyedSubtree(
+                                key: _chipKeyFor(subs[index - 1].path),
+                                child: Obx(
+                                  () => _buildCreatorChip(context, subs[index - 1]),
+                                ),
                               ),
                       ),
               ),
@@ -347,22 +408,9 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
                     child: ColoredBox(
                       color: colors.surfaceContainerHighest,
                       child: avatar != null && avatar.isNotEmpty
-                          ? CachedNetworkImage(
-                              imageUrl: avatar,
-                              httpHeaders: const {
+                          ? CachedNetworkImage(key: ValueKey(avatar), imageUrl: avatar, httpHeaders: const {
                                 'Referer': 'https://cn.pornhub.com/',
-                              },
-                              width: 52,
-                              height: 52,
-                              memCacheWidth: 208,
-                              memCacheHeight: 208,
-                              fit: BoxFit.cover,
-                              errorWidget: (_, _, _) => Center(
-                                child: Text(
-                                  name.isEmpty ? 'U' : name[0].toUpperCase(),
-                                ),
-                              ),
-                            )
+                              }, width: 52, height: 52, memCacheWidth: 208, memCacheHeight: 208, fit: BoxFit.cover, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black))
                           : creator == null
                           ? Icon(
                               Icons.people_alt_rounded,
@@ -457,19 +505,9 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
           children: <Widget>[
             if (avatarUrl != null && avatarUrl.isNotEmpty) ...<Widget>[
               ClipOval(
-                child: CachedNetworkImage(
-                  imageUrl: avatarUrl,
-                  httpHeaders: const <String, String>{
+                child: CachedNetworkImage(key: ValueKey(avatarUrl), imageUrl: avatarUrl, httpHeaders: const <String, String>{
                     'Referer': 'https://cn.pornhub.com/',
-                  },
-                  width: 18,
-                  height: 18,
-                  memCacheWidth: 72,
-                  memCacheHeight: 72,
-                  fit: BoxFit.cover,
-                  errorWidget: (_, _, _) =>
-                      _letterAvatar(context, label, selected),
-                ),
+                  }, width: 18, height: 18, memCacheWidth: 72, memCacheHeight: 72, fit: BoxFit.cover, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black)),
               ),
             ] else
               _letterAvatar(context, label, selected),
@@ -553,7 +591,12 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
       final onRetry = isClips
           ? () => _ctrl.loadClips(reset: true)
           : () => _ctrl.loadFeed(reset: true);
-      _ctrl.selectedCreator.value;
+      final creator = _ctrl.selectedCreator.value;
+      final sitePath = creator == PornHubController.allSubs
+          ? '/subscriptions'
+          : isClips
+          ? PornHubSource.clipsPathOf(creator)
+          : PornHubSource.creatorVideoCandidates(creator).firstOrNull;
 
       if (loading && videos.isEmpty) {
         return ShimmerVideoGrid(
@@ -570,8 +613,12 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
             children: <Widget>[
               const SizedBox(height: 60),
               PornHubErrorBlock(
-                message: error ?? (isClips ? '暂未获取到切片' : '暂未获取到视频'),
+                message: error ??
+                    (creator == PornHubController.allSubs
+                        ? '请选择一位订阅的创作者'
+                        : isClips ? '暂未获取到切片' : '暂未获取到视频'),
                 onRetry: onRetry,
+                sitePath: sitePath,
               ),
             ],
           ),
@@ -600,6 +647,12 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
                     label: Text(error),
                   ),
                 ),
+              if (PornHubSource.isSiteAccessError(error))
+                SliverToBoxAdapter(
+                  child: Center(
+                    child: PornHubSiteButton(sitePath: sitePath, onRetry: onRetry),
+                  ),
+                ),
               SliverToBoxAdapter(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(14, 8, 14, 2),
@@ -617,7 +670,7 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
                         ? _ctrl.clipVideos.length
                         : _ctrl.feedTotalCount.value;
                     return Text(
-                      '${_ctrl.selectedCreatorName}$countLabel · ${key == PornHubController.allSubs ? '网页顺序' : '最新优先'} · 已加载 $loaded 条',
+                      '${_ctrl.selectedCreatorName}$countLabel · ${key == PornHubController.allSubs ? '已加载作品按时间排列' : '最新优先'} · 已加载 $loaded 条',
                       style: TextStyle(
                         fontSize: 12,
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -636,12 +689,15 @@ class _PornHubSubscriptionsTabState extends State<PornHubSubscriptionsTab> {
                 footer: PornHubListFooter(
                   isLoadingMore: loading,
                   currentPage: isClips ? _ctrl.clipsPage : _ctrl.feedPage,
-                  onJump: isClips ? _ctrl.jumpClipsPage : _ctrl.jumpFeedPage,
+                  onJump: creator == PornHubController.allSubs && !isClips
+                      ? null
+                      : isClips ? _ctrl.jumpClipsPage : _ctrl.jumpFeedPage,
                   hasMore: hasMore,
                   onLoadMore: isClips
                       ? _ctrl.loadMoreClips
                       : _ctrl.loadMoreFeed,
                   errorText: error,
+                  sitePath: sitePath,
                 ),
                 gridBuilder: (pageItems) => SliverPornHubGrid(
                   videos: pageItems,
