@@ -26,30 +26,42 @@ import 'package:get/get.dart';
 
 import '../../../data/models/pornhub_models.dart';
 import '../../../services/pornhub_auth_service.dart';
-import '../widgets/pornhub_playlist_card.dart';
 import '../../../data/models/video_item.dart';
 import '../pornhub_controller.dart';
 import '../widgets/pornhub_actions.dart';
 import '../widgets/pornhub_login_form.dart';
 import '../widgets/pornhub_video_grid.dart';
-import 'pornhub_browse_page.dart';
 
 /// 「我的」页里的三个板块。
-enum PornHubMineSection { favorites, playlists, history }
+enum PornHubMineSection { myVideos, myPlaylists, savedPlaylists, history }
 
 class PornHubMineTab extends StatefulWidget {
-  const PornHubMineTab({super.key});
+  const PornHubMineTab({super.key, this.headerOnly = false, this.bodyOnly = false});
+  final bool headerOnly;
+  final bool bodyOnly;
 
   @override
   State<PornHubMineTab> createState() => _PornHubMineTabState();
 }
 
 class _PornHubMineTabState extends State<PornHubMineTab> {
-  PornHubMineSection _section = PornHubMineSection.favorites;
+  PornHubMineSection get _section {
+    final idx = _ctrl.mineSectionIndex.value;
+    if (idx == 1) return PornHubMineSection.myPlaylists;
+    if (idx == 2) return PornHubMineSection.savedPlaylists;
+    if (idx == 3) return PornHubMineSection.history;
+    return PornHubMineSection.myVideos;
+  }
 
-  /// 「片单」板块的第二行是否展开成两列封面卡片。默认收起（一行横向滑动）。
   bool _playlistsExpanded = false;
+  PornHubMineSection? _lastScrolledSection;
   Worker? _accountWorker;
+  Worker? _scrollWorker;
+
+  final ScrollController _publicPlScroll = ScrollController();
+  final Map<String, GlobalKey> _publicPlKeys = <String, GlobalKey>{};
+  final ScrollController _savedPlScroll = ScrollController();
+  final Map<String, GlobalKey> _savedPlKeys = <String, GlobalKey>{};
 
   PornHubController get _ctrl => PornHubController.to;
 
@@ -69,79 +81,158 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
         },
       );
     }
-    // 首帧后再触发，避免在 build 期间改 Rx 状态。
+    _scrollWorker = everAll(
+      [
+        _ctrl.mineSectionIndex,
+        _ctrl.selectedPublicPlaylistId,
+        _ctrl.selectedSavedPlaylistId,
+        _ctrl.publicPlaylists,
+        _ctrl.myPlaylists,
+      ],
+      (_) => _syncPlaylistBarScroll(),
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _ensureLoaded(_section);
+      if (mounted) {
+        _ensureLoaded(_section);
+        _syncPlaylistBarScroll(forceInstant: true);
+      }
     });
   }
 
   @override
   void dispose() {
     _accountWorker?.dispose();
+    _scrollWorker?.dispose();
+    _publicPlScroll.dispose();
+    _savedPlScroll.dispose();
     super.dispose();
   }
 
-  // ------------------------------------------------------------ 加载
-
-  /// 切到某板块时按需加载；已有数据就不重复请求。
-  void _ensureLoaded(PornHubMineSection s) {
-    if (!_ctrl.isLoggedIn) return;
-    switch (s) {
-      case PornHubMineSection.favorites:
-        // 「收藏」板块两个 chip 的计数分别来自收藏视频与公开片单，
-        // 所以进入该板块要同时确保两者都拉过。
-        if (_ctrl.favorites.isEmpty) unawaited(_ctrl.loadFavorites());
-        if (_ctrl.publicPlaylists.isEmpty) {
-          unawaited(_ctrl.loadPublicPlaylists());
-        }
-      case PornHubMineSection.playlists:
-        unawaited(_ensurePlaylistSelection());
-      case PornHubMineSection.history:
-        unawaited(_ctrl.loadHistory());
+  void _syncPlaylistBarScroll({bool forceInstant = false}) {
+    final sec = _section;
+    final entering = forceInstant || _lastScrolledSection != sec;
+    _lastScrolledSection = sec;
+    if (_playlistsExpanded) return;
+    if (sec == PornHubMineSection.myPlaylists) {
+      final pid = _ctrl.selectedPublicPlaylistId.value;
+      if (pid != null && pid.isNotEmpty) {
+        _scrollBarTo(
+          scroll: _publicPlScroll,
+          keys: _publicPlKeys,
+          playlists: _ctrl.publicPlaylists,
+          pid: pid,
+          instant: entering,
+        );
+      }
+    } else if (sec == PornHubMineSection.savedPlaylists) {
+      final pid = _ctrl.selectedSavedPlaylistId.value;
+      if (pid != null && pid.isNotEmpty) {
+        _scrollBarTo(
+          scroll: _savedPlScroll,
+          keys: _savedPlKeys,
+          playlists: _ctrl.myPlaylists,
+          pid: pid,
+          instant: entering,
+        );
+      }
     }
   }
 
-  /// 进入「片单」板块：先确保片单列表已加载，再默认选中第一个并加载其视频。
-  Future<void> _ensurePlaylistSelection() async {
-    if (_ctrl.myPlaylists.isEmpty) await _ctrl.loadMyPlaylists();
-    if (!mounted || _ctrl.myPlaylists.isEmpty) return;
-    if (!_ctrl.myPlaylists.any((p) => p.id == _ctrl.selectedPlaylistId.value)) {
-      await _ctrl.loadPlaylistVideos(_ctrl.myPlaylists.first.id);
+  void _scrollBarTo({
+    required ScrollController scroll,
+    required Map<String, GlobalKey> keys,
+    required List<PornHubPlaylist> playlists,
+    required String pid,
+    required bool instant,
+  }) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _playlistsExpanded) return;
+      final ctx = keys[pid]?.currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.35,
+          duration: instant ? Duration.zero : const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+        return;
+      }
+      if (!scroll.hasClients) return;
+      final idx = playlists.indexWhere((e) => e.id == pid);
+      if (idx < 0 || playlists.length <= 1) return;
+      final maxExt = scroll.position.maxScrollExtent;
+      if (maxExt <= 0) return;
+      final ratio = (idx / (playlists.length - 1)).clamp(0.0, 1.0);
+      final target = (maxExt * ratio).clamp(0.0, maxExt);
+      if (instant) {
+        scroll.jumpTo(target);
+      } else {
+        scroll.animateTo(
+          target,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+        );
+      }
+      // Second-stage refinement once the target chip is built into viewport
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _playlistsExpanded) return;
+        final ctx2 = keys[pid]?.currentContext;
+        if (ctx2 != null) {
+          Scrollable.ensureVisible(
+            ctx2,
+            alignment: 0.35,
+            duration: instant ? Duration.zero : const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+          );
+        }
+      });
+    });
+  }
+
+  void _ensureLoaded(PornHubMineSection s) {
+    if (!_ctrl.isLoggedIn) return;
+    switch (s) {
+      case PornHubMineSection.myVideos:
+        if (_ctrl.favorites.isEmpty) unawaited(_ctrl.loadFavorites());
+      case PornHubMineSection.myPlaylists:
+        _ctrl.selectMineSlot(section: 1);
+      case PornHubMineSection.savedPlaylists:
+        _ctrl.selectMineSlot(section: 2);
+      case PornHubMineSection.history:
+        if (_ctrl.history.isEmpty) unawaited(_ctrl.loadHistory());
     }
   }
 
   void _switchTo(PornHubMineSection s) {
     if (_section == s) return;
-    setState(() => _section = s);
-    _ensureLoaded(s);
+    if (_playlistsExpanded) setState(() => _playlistsExpanded = false);
+    _ctrl.selectMineSlot(section: s.index);
   }
 
-  void _selectSub(PornHubMineSub sub) {
-    if (_ctrl.selectedMineSub.value == sub) return;
-    _ctrl.selectedMineSub.value = sub;
-    if (sub == PornHubMineSub.playlists && _ctrl.publicPlaylists.isEmpty) {
-      unawaited(_ctrl.loadPublicPlaylists());
-    }
-    if (sub == PornHubMineSub.videos && _ctrl.favorites.isEmpty) {
-      unawaited(_ctrl.loadFavorites());
-    }
+  void _selectPlaylist(String id, {required bool isPublic}) {
+    _ctrl.selectMineSlot(section: isPublic ? 1 : 2, playlistId: id);
   }
-
-  void _selectPlaylist(String id) {
-    if (_ctrl.selectedPlaylistId.value == id &&
-        _ctrl.playlistVideos.isNotEmpty) {
-      return;
-    }
-    unawaited(_ctrl.loadPlaylistVideos(id));
-  }
-
-  // ------------------------------------------------------------ build
 
   @override
   Widget build(BuildContext context) {
     return Obx(() {
-      if (!_ctrl.isLoggedIn) return const PornHubLoginForm();
+      if (!_ctrl.isLoggedIn) {
+        return widget.headerOnly ? const SizedBox.shrink() : const PornHubLoginForm();
+      }
       final theme = Theme.of(context);
+      if (widget.headerOnly) {
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            _sectionBar(theme),
+            _secondaryBar(theme),
+            const Divider(height: 1),
+          ],
+        );
+      }
+      if (widget.bodyOnly) {
+        return _body();
+      }
       return Column(
         children: <Widget>[
           _sectionBar(theme),
@@ -152,42 +243,45 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
     });
   }
 
-  /// 计数文案：只在已知且大于 0 时拼上「 · N」，避免未加载时显示 0。
-  String _countLabel(String base, int? count) =>
-      (count != null && count > 0) ? '$base · $count' : base;
-
-  /// 第一行：三个板块 chip，**等宽各占 1/3、文字居中**，固定不随内容滚动。
-  ///
-  /// 复用收藏板块「我的视频 / 我的片单」的 [_subChip]，让两行排版风格一致；
-  /// 原先按内容自适应宽度会让「历史 · 1858」明显更宽，视觉不均衡。
+  /// 第一行：四栏等宽横排（我的视频 / 我的片单 / 收藏片单 / 历史记录），字号与内边距协调不折行。
   Widget _sectionBar(ThemeData theme) {
+    final sec = _section;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+      padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
       child: Row(
         children: <Widget>[
           Expanded(
-            child: _subChip(
+            child: _topTabChip(
               theme,
-              label: _countLabel('收藏', _ctrl.favorites.length),
-              selected: _section == PornHubMineSection.favorites,
-              onTap: () => _switchTo(PornHubMineSection.favorites),
+              label: '我的视频',
+              selected: sec == PornHubMineSection.myVideos,
+              onTap: () => _switchTo(PornHubMineSection.myVideos),
             ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 6),
           Expanded(
-            child: _subChip(
+            child: _topTabChip(
               theme,
-              label: _countLabel('片单', _ctrl.myPlaylists.length),
-              selected: _section == PornHubMineSection.playlists,
-              onTap: () => _switchTo(PornHubMineSection.playlists),
+              label: '我的片单',
+              selected: sec == PornHubMineSection.myPlaylists,
+              onTap: () => _switchTo(PornHubMineSection.myPlaylists),
             ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 6),
           Expanded(
-            child: _subChip(
+            child: _topTabChip(
               theme,
-              label: _countLabel('历史', _ctrl.historyTotal.value),
-              selected: _section == PornHubMineSection.history,
+              label: '收藏片单',
+              selected: sec == PornHubMineSection.savedPlaylists,
+              onTap: () => _switchTo(PornHubMineSection.savedPlaylists),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: _topTabChip(
+              theme,
+              label: '历史记录',
+              selected: sec == PornHubMineSection.history,
               onTap: () => _switchTo(PornHubMineSection.history),
             ),
           ),
@@ -196,51 +290,50 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
     );
   }
 
-  /// 第二行：随当前板块变化（历史板块没有第二行）。
   Widget _secondaryBar(ThemeData theme) {
     switch (_section) {
-      case PornHubMineSection.favorites:
-        return _favoritesSubBar(theme);
-      case PornHubMineSection.playlists:
-        return _playlistsBar(theme);
+      case PornHubMineSection.myVideos:
+        return const SizedBox.shrink();
+      case PornHubMineSection.myPlaylists:
+        return _playlistsBar(
+          theme,
+          playlists: _ctrl.publicPlaylists,
+          activeId: _ctrl.selectedPublicPlaylistId.value,
+          isPublic: true,
+          scrollCtrl: _publicPlScroll,
+          keys: _publicPlKeys,
+          expandedTitle: '我的片单 · ${_ctrl.publicPlaylists.length}',
+        );
+      case PornHubMineSection.savedPlaylists:
+        return _playlistsBar(
+          theme,
+          playlists: _ctrl.myPlaylists,
+          activeId: _ctrl.selectedSavedPlaylistId.value,
+          isPublic: false,
+          scrollCtrl: _savedPlScroll,
+          keys: _savedPlKeys,
+          expandedTitle: '收藏片单 · ${_ctrl.myPlaylists.length}',
+        );
       case PornHubMineSection.history:
         return const SizedBox.shrink();
     }
   }
 
-  /// 收藏板块的第二行：两个 chip 各占整行 50%，文字居中。
-  Widget _favoritesSubBar(ThemeData theme) {
-    final sub = _ctrl.selectedMineSub.value;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
-      child: Row(
-        children: <Widget>[
-          Expanded(
-            child: _subChip(
-              theme,
-              label: _countLabel('我的视频', _ctrl.favorites.length),
-              selected: sub == PornHubMineSub.videos,
-              onTap: () => _selectSub(PornHubMineSub.videos),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: _subChip(
-              theme,
-              label: _countLabel('我的片单', _ctrl.publicPlaylists.length),
-              selected: sub == PornHubMineSub.playlists,
-              onTap: () => _selectSub(PornHubMineSub.playlists),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// 片单板块的第二行：收起时一行 chip，展开时两列封面卡片。
-  Widget _playlistsBar(ThemeData theme) {
-    final playlists = _ctrl.myPlaylists;
+  Widget _playlistsBar(
+    ThemeData theme, {
+    required List<PornHubPlaylist> playlists,
+    required String? activeId,
+    required bool isPublic,
+    required ScrollController scrollCtrl,
+    required Map<String, GlobalKey> keys,
+    required String expandedTitle,
+  }) {
+    if (playlists.isEmpty) return const SizedBox.shrink();
+    final effectiveId = (activeId != null && playlists.any((p) => p.id == activeId))
+        ? activeId
+        : playlists.first.id;
     return Column(
+      mainAxisSize: MainAxisSize.min,
       children: [
         SizedBox(
           height: 50,
@@ -252,20 +345,21 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
               ),
               Expanded(
                 child: _playlistsExpanded
-                    ? Text(
-                        '收藏的片单 · ${playlists.length}',
-                        style: theme.textTheme.titleSmall,
-                      )
+                    ? Text(expandedTitle, style: theme.textTheme.titleSmall)
                     : ListView.separated(
+                        key: ValueKey(isPublic ? 'ph_pub_pl_bar' : 'ph_sav_pl_bar'),
+                        controller: scrollCtrl,
                         scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(
-                          vertical: 8,
-                          horizontal: 2,
-                        ),
+                        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 2),
                         itemCount: playlists.length,
                         separatorBuilder: (_, _) => const SizedBox(width: 8),
-                        itemBuilder: (_, i) =>
-                            _playlistChip(theme, playlists[i]),
+                        itemBuilder: (_, i) {
+                          final pl = playlists[i];
+                          return KeyedSubtree(
+                            key: keys.putIfAbsent(pl.id, GlobalKey.new),
+                            child: _playlistChip(theme, pl, selected: pl.id == effectiveId, isPublic: isPublic),
+                          );
+                        },
                       ),
               ),
             ],
@@ -276,51 +370,55 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
             height: MediaQuery.sizeOf(context).height * 0.26,
             child: AdaptiveCardGrid(
               padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
-
               childAspectRatio: 1.15,
               crossAxisSpacing: 6,
               mainAxisSpacing: 6,
-
               itemCount: playlists.length,
-              itemBuilder: (_, i) => _playlistTile(theme, playlists[i]),
+              itemBuilder: (_, i) => _playlistTile(
+                theme,
+                playlists[i],
+                selected: playlists[i].id == effectiveId,
+                isPublic: isPublic,
+              ),
             ),
           ),
       ],
     );
   }
 
-  // ------------------------------------------------------------ chip 组件
-
-  /// 收藏板块里「各占 50%」的居中 chip。
-  Widget _subChip(
+  Widget _topTabChip(
     ThemeData theme, {
     required String label,
     required bool selected,
     required VoidCallback onTap,
   }) {
     final colors = theme.colorScheme;
-    return Material(
-      color: selected ? colors.primaryContainer : colors.surfaceContainerHigh,
-      borderRadius: BorderRadius.circular(16),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(16),
-        onTap: onTap,
-        child: Container(
-          height: 36,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: selected ? colors.primary : colors.outlineVariant,
-              width: selected ? 1.2 : 0.6,
-            ),
+    return InkWell(
+      borderRadius: BorderRadius.circular(18),
+      onTap: onTap,
+      child: Container(
+        height: 34,
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: selected ? colors.primary : colors.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: selected ? colors.primary : colors.outlineVariant,
+            width: 0.8,
           ),
+        ),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
           child: Text(
             label,
+            maxLines: 1,
+            softWrap: false,
+            textAlign: TextAlign.center,
             style: TextStyle(
-              fontSize: 12,
-              fontWeight: selected ? FontWeight.bold : FontWeight.normal,
-              color: selected ? colors.onPrimaryContainer : colors.onSurface,
+              fontSize: 12.5,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              color: selected ? colors.onPrimary : colors.onSurface,
             ),
           ),
         ),
@@ -331,27 +429,24 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
   Widget _expandChip(ThemeData theme) {
     final colors = theme.colorScheme;
     return InkWell(
-      borderRadius: BorderRadius.circular(16),
+      borderRadius: BorderRadius.circular(18),
       onTap: () => setState(() => _playlistsExpanded = !_playlistsExpanded),
       child: Container(
+        height: 34,
         padding: const EdgeInsets.symmetric(horizontal: 10),
-        alignment: Alignment.center,
         decoration: BoxDecoration(
           color: colors.primaryContainer,
-          borderRadius: BorderRadius.circular(16),
+          borderRadius: BorderRadius.circular(18),
           border: Border.all(color: colors.primary, width: 0.8),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
+          children: [
             Icon(
-              _playlistsExpanded
-                  ? Icons.keyboard_arrow_up_rounded
-                  : Icons.keyboard_arrow_down_rounded,
-              size: 18,
+              _playlistsExpanded ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down,
+              size: 16,
               color: colors.onPrimaryContainer,
             ),
-            const SizedBox(width: 2),
             Text(
               _playlistsExpanded ? '收起' : '展开',
               style: TextStyle(
@@ -366,49 +461,44 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
     );
   }
 
-  /// 收起态：左侧封面小方块 + 右侧「名称 · 数量」。
-  Widget _playlistChip(ThemeData theme, PornHubPlaylist p) {
+  Widget _playlistChip(
+    ThemeData theme,
+    PornHubPlaylist p, {
+    required bool selected,
+    required bool isPublic,
+  }) {
     final colors = theme.colorScheme;
-    final selected = _ctrl.selectedPlaylistId.value == p.id;
     return InkWell(
       borderRadius: BorderRadius.circular(16),
-      onTap: () => _selectPlaylist(p.id),
+      onTap: () => _selectPlaylist(p.id, isPublic: isPublic),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8),
+        padding: const EdgeInsets.fromLTRB(4, 3, 10, 3),
         decoration: BoxDecoration(
-          color: selected
-              ? colors.primaryContainer
-              : colors.surfaceContainerHigh,
+          color: selected ? colors.primary : colors.surfaceContainerHigh,
           borderRadius: BorderRadius.circular(16),
           border: Border.all(
             color: selected ? colors.primary : colors.outlineVariant,
-            width: selected ? 1.2 : 0.6,
+            width: 0.8,
           ),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
+          children: [
             ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: SizedBox(
-                width: 26,
-                height: 26,
-                child: _playlistCover(p, colors, 26),
-              ),
+              borderRadius: BorderRadius.circular(12),
+              child: _playlistCover(p, colors, 26),
             ),
             const SizedBox(width: 6),
             ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 170),
+              constraints: const BoxConstraints(maxWidth: 140),
               child: Text(
-                '${p.title} · ${p.videoCount}',
+                p.videoCount > 0 ? '${p.title} · ${p.videoCount}' : p.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: selected ? FontWeight.bold : FontWeight.normal,
-                  color: selected
-                      ? colors.onPrimaryContainer
-                      : colors.onSurface,
+                  color: selected ? colors.onPrimary : colors.onSurface,
                 ),
               ),
             ),
@@ -418,27 +508,55 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
     );
   }
 
-  /// 展开态网格单元：封面 + 名称 + 数量。
-  Widget _playlistTile(ThemeData theme, PornHubPlaylist p) =>
-      PornHubPlaylistCard(
-        playlist: p,
-        selected: _ctrl.selectedPlaylistId.value == p.id,
-        onTap: () => _selectPlaylist(p.id),
-      );
-
-  // ------------------------------------------------------------ 内容区
+  Widget _playlistTile(
+    ThemeData theme,
+    PornHubPlaylist p, {
+    required bool selected,
+    required bool isPublic,
+  }) {
+    final colors = theme.colorScheme;
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: () {
+        _selectPlaylist(p.id, isPublic: isPublic);
+        setState(() => _playlistsExpanded = false);
+      },
+      child: Container(
+        decoration: BoxDecoration(
+          color: selected ? colors.primaryContainer : colors.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: selected ? colors.primary : colors.outlineVariant,
+            width: selected ? 1.5 : 0.8,
+          ),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(child: _playlistCover(p, colors, 120)),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+              child: Text(
+                p.videoCount > 0 ? '${p.title} (${p.videoCount})' : p.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: selected ? FontWeight.bold : FontWeight.w500,
+                  color: selected ? colors.onPrimaryContainer : colors.onSurface,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   Widget _body() {
     switch (_section) {
-      case PornHubMineSection.favorites:
-        if (_ctrl.selectedMineSub.value == PornHubMineSub.playlists) {
-          return _PublicPlaylistsPane(
-            items: _ctrl.publicPlaylists,
-            loading: _ctrl.isLoadingPublicPlaylists.value,
-            error: _ctrl.publicPlaylistsError.value,
-            onRetry: () => _ctrl.loadPublicPlaylists(),
-          );
-        }
+      case PornHubMineSection.myVideos:
         return _VideoPane(
           currentPage: _ctrl.favoritesPage.value,
           onJump: (page) => _ctrl.loadFavorites(targetPage: page),
@@ -451,23 +569,40 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
           loading: _ctrl.isLoadingFavorites.value,
           error: _ctrl.favoritesError.value,
           emptyHint: '还没有收藏任何视频',
-          onRetry: () => _ctrl.loadFavorites(),
+          onRetry: () => _ctrl.loadFavorites(force: true),
         );
-      case PornHubMineSection.playlists:
+      case PornHubMineSection.myPlaylists:
         return _VideoPane(
           currentPage: _ctrl.playlistPage,
           onJump: _ctrl.jumpPlaylistPage,
           items: _ctrl.playlistVideos,
-          loading: _ctrl.isLoadingPlaylistVideos.value,
-          error: _ctrl.playlistVideosError.value,
-          emptyHint: '该片单还没有视频',
+          loading: _ctrl.isLoadingPublicPlaylists.value || _ctrl.isLoadingPlaylistVideos.value,
+          error: _ctrl.publicPlaylistsError.value ?? _ctrl.playlistVideosError.value,
+          emptyHint: _ctrl.publicPlaylists.isEmpty ? '还没有公开片单' : '该片单还没有视频',
           hasMore: _ctrl.playlistHasMore.value,
           onLoadMore: _ctrl.loadMorePlaylistVideos,
           onRetry: () {
-            final id = _ctrl.selectedPlaylistId.value;
+            final id = _ctrl.selectedPublicPlaylistId.value;
             return id == null
-                ? Future<void>.value()
-                : _ctrl.loadPlaylistVideos(id);
+                ? _ctrl.loadPublicPlaylists(force: true)
+                : _ctrl.loadPlaylistVideos(id, force: true);
+          },
+        );
+      case PornHubMineSection.savedPlaylists:
+        return _VideoPane(
+          currentPage: _ctrl.playlistPage,
+          onJump: _ctrl.jumpPlaylistPage,
+          items: _ctrl.playlistVideos,
+          loading: _ctrl.isLoadingMyPlaylists.value || _ctrl.isLoadingPlaylistVideos.value,
+          error: _ctrl.myPlaylistsError.value ?? _ctrl.playlistVideosError.value,
+          emptyHint: _ctrl.myPlaylists.isEmpty ? '还没有收藏任何片单' : '该片单还没有视频',
+          hasMore: _ctrl.playlistHasMore.value,
+          onLoadMore: _ctrl.loadMorePlaylistVideos,
+          onRetry: () {
+            final id = _ctrl.selectedSavedPlaylistId.value;
+            return id == null
+                ? _ctrl.loadMyPlaylists(force: true)
+                : _ctrl.loadPlaylistVideos(id, force: true);
           },
         );
       case PornHubMineSection.history:
@@ -483,7 +618,7 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
           loading: _ctrl.isLoadingHistory.value,
           error: _ctrl.historyError.value,
           emptyHint: '还没有观看记录',
-          onRetry: () => _ctrl.loadHistory(),
+          onRetry: () => _ctrl.loadHistory(force: true),
         );
     }
   }
@@ -509,17 +644,7 @@ Widget _playlistCover(PornHubPlaylist p, ColorScheme colors, double size) {
   );
   final url = p.coverUrl;
   if (url == null || url.isEmpty) return fallback;
-  return CachedNetworkImage(
-    imageUrl: url,
-    httpHeaders: const <String, String>{'Referer': 'https://cn.pornhub.com/'},
-    width: size,
-    height: size,
-    fit: BoxFit.cover,
-    memCacheWidth: (size * 3).round(),
-    memCacheHeight: (size * 3).round(),
-    placeholder: (_, _) => fallback,
-    errorWidget: (_, _, _) => fallback,
-  );
+  return CachedNetworkImage(key: ValueKey(url), imageUrl: url, httpHeaders: const <String, String>{'Referer': 'https://cn.pornhub.com/'}, width: size, height: size, fit: BoxFit.cover, memCacheWidth: (size * 3).round(), memCacheHeight: (size * 3).round(), fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black));
 }
 
 /// 视频网格面板（收藏视频 / 片单视频 / 历史共用）。
@@ -595,66 +720,6 @@ class _VideoPane extends StatelessWidget {
               ),
             ],
           ],
-        ),
-      ),
-    );
-  }
-}
-
-/// 收藏 · 我的片单：`/playlists/public` 的片单列表，点某片单进入其视频。
-class _PublicPlaylistsPane extends StatelessWidget {
-  const _PublicPlaylistsPane({
-    required this.items,
-    required this.loading,
-    required this.error,
-    required this.onRetry,
-  });
-
-  final List<PornHubPlaylist> items;
-  final bool loading;
-  final String? error;
-  final Future<void> Function() onRetry;
-
-  @override
-  Widget build(BuildContext context) {
-    if (loading && items.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    if (items.isEmpty) {
-      return RefreshIndicator(
-        onRefresh: onRetry,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(
-            parent: BouncingScrollPhysics(),
-          ),
-          children: <Widget>[
-            const SizedBox(height: 60),
-            PornHubErrorBlock(message: error ?? '还没有片单', onRetry: onRetry),
-          ],
-        ),
-      );
-    }
-    return RefreshIndicator(
-      onRefresh: onRetry,
-      child: AdaptiveCardGrid(
-        physics: const AlwaysScrollableScrollPhysics(
-          parent: BouncingScrollPhysics(),
-        ),
-        padding: const EdgeInsets.fromLTRB(10, 10, 10, 20),
-
-        childAspectRatio: 1.15,
-        crossAxisSpacing: 8,
-        mainAxisSpacing: 8,
-
-        itemCount: items.length,
-        itemBuilder: (context, index) => PornHubPlaylistCard(
-          playlist: items[index],
-          onTap: () => Get.to<void>(
-            () => PornHubBrowsePage(
-              title: items[index].title,
-              path: items[index].url,
-            ),
-          ),
         ),
       ),
     );

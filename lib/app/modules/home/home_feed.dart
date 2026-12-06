@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../shared/widgets/shimmer_skeleton.dart';
 import 'package:flutter/rendering.dart';
 import 'package:get/get.dart';
 
@@ -8,7 +9,6 @@ import '../../data/models/video_item.dart';
 import '../../data/sources/site91md_source.dart';
 import '../../data/sources/video_source.dart';
 import '../../routes/app_navigator.dart';
-import '../../shared/widgets/shimmer_skeleton.dart';
 import '../../widgets/append_pagination_footer.dart';
 import '../../widgets/bili_video_card.dart';
 import '../../widgets/common.dart';
@@ -34,9 +34,7 @@ class HomeFeed extends StatelessWidget {
           controller.source is Site91MdSource || controller.videos.isEmpty;
       if (replacesContent) {
         if (controller.loadingFirst.value) {
-          return ShimmerVideoGrid(
-            crossAxisCount: ResponsiveLayout.isWideScreen(context) ? 4 : 2,
-          );
+          return ShimmerVideoGrid(crossAxisCount: ResponsiveLayout.isWideScreen(context) ? 4 : 2);
         }
         final error = controller.error.value;
         if (error != null) {

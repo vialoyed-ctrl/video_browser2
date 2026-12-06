@@ -263,16 +263,7 @@ final class Media3Preloader {
       @NonNull Context context,
       @NonNull Map<String, String> headers,
       @Nullable String userAgent) {
-    DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory();
-    if (userAgent != null && !userAgent.isEmpty()) {
-      httpFactory.setUserAgent(userAgent);
-    }
-    httpFactory.setAllowCrossProtocolRedirects(true);
-    httpFactory.setConnectTimeoutMs(HTTP_CONNECT_TIMEOUT_MS);
-    httpFactory.setReadTimeoutMs(HTTP_READ_TIMEOUT_MS);
-    if (!headers.isEmpty()) {
-      httpFactory.setDefaultRequestProperties(headers);
-    }
+    DataSource.Factory httpFactory = SharedOkHttpClient.createFactory(headers, userAgent);
     return new DefaultDataSource.Factory(context, httpFactory);
   }
 

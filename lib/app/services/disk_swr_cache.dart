@@ -8,9 +8,13 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/widgets.dart';
+import 'package:get/get.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/app_logger.dart';
+import '../widgets/app_toast.dart';
 import '../data/models/video_item.dart';
 import '../data/sources/video_source.dart';
 
@@ -588,5 +592,136 @@ class DiskVideoPageCache {
     _generation++;
     _diskFlushTimer?.cancel();
     _diskFlushTimer = null;
+  }
+}
+
+/// 极简 JSON 本地快照缓存（通用 SWR 秒开底座）：
+/// 只存列表/卡片展示所需的轻量字段（绝不保存会过期的视频流地址），
+/// 单页仅几 KB，冷启动与切页 5ms 内直接出画面，后台再静默刷新。
+class DiskJsonSnapshotCache {
+  DiskJsonSnapshotCache._();
+  static final DiskJsonSnapshotCache instance = DiskJsonSnapshotCache._();
+
+  static const String _prefix = 'json_snap_v1_';
+  static const String _indexKey = 'json_snap_v1__index';
+  static const int _maxDiskKeys = 120;
+
+  final Map<String, Map<String, dynamic>> _memory =
+      <String, Map<String, dynamic>>{};
+
+  Map<String, dynamic>? peekMemory(String key) => _memory[key];
+
+  String _storageKey(String key) =>
+      '$_prefix${base64Url.encode(utf8.encode(key))}';
+
+  Future<Map<String, dynamic>?> readJson(String key) async {
+    final mem = _memory[key];
+    if (mem != null) return mem;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_storageKey(key));
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        _memory[key] = decoded;
+        return decoded;
+      }
+    } catch (e) {
+      AppLogger.d('JsonSnapshot', '读取极简 JSON 快照失败 ($key): $e');
+    }
+    return null;
+  }
+
+  Future<void> writeJson(String key, Map<String, dynamic> data) async {
+    _memory[key] = data;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final sKey = _storageKey(key);
+      final encoded = jsonEncode(data);
+      await prefs.setString(sKey, encoded);
+      final index = (prefs.getStringList(_indexKey) ?? <String>[]).toList();
+      index.remove(sKey);
+      index.add(sKey);
+      while (index.length > _maxDiskKeys) {
+        final evicted = index.removeAt(0);
+        await prefs.remove(evicted);
+      }
+      await prefs.setStringList(_indexKey, index);
+    } catch (e) {
+      AppLogger.d('JsonSnapshot', '写入极简 JSON 快照失败 ($key): $e');
+    }
+  }
+
+  static Map<String, dynamic> encodeCompactVideo(VideoItem v) => <String, dynamic>{
+    'id': v.id,
+    't': v.title,
+    'a': v.author,
+    if (v.authorUrl != null && v.authorUrl!.isNotEmpty) 'au': v.authorUrl,
+    if (v.detailUrl != null && v.detailUrl!.isNotEmpty) 'd': v.detailUrl,
+    if (v.thumbnailUrl != null && v.thumbnailUrl!.isNotEmpty) 'th': v.thumbnailUrl,
+    if (v.durationStr != null && v.durationStr!.isNotEmpty) 'ds': v.durationStr,
+    if (v.viewsStr != null && v.viewsStr!.isNotEmpty) 'vs': v.viewsStr,
+    if (v.publishedAt != null && v.publishedAt!.isNotEmpty) 'p': v.publishedAt,
+  };
+
+  static VideoItem decodeCompactVideo(Map<String, dynamic> m) => VideoItem(
+    id: (m['id'] ?? '').toString(),
+    title: (m['t'] ?? '').toString(),
+    author: (m['a'] ?? '').toString(),
+    authorUrl: m['au']?.toString(),
+    hlsUrl: '',
+    detailUrl: m['d']?.toString(),
+    thumbnailUrl: m['th']?.toString(),
+    durationStr: m['ds']?.toString(),
+    viewsStr: m['vs']?.toString(),
+    publishedAt: m['p']?.toString(),
+  );
+
+  /// 后台拉回新列表后，先静默预加载首屏可见封面图（最多 3 秒兜底），
+  /// 等图片进缓存后再替换 UI，避免画面闪白或封面重绘。
+  static Future<void> precacheThumbnails(
+    Iterable<String?> urls, {
+    Map<String, String>? headers,
+    int limit = 8,
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
+    final ctx = Get.context;
+    if (ctx == null) return;
+    final targets = urls
+        .whereType<String>()
+        .map((u) => u.trim())
+        .where((u) => u.startsWith('http://') || u.startsWith('https://'))
+        .toSet()
+        .take(limit)
+        .toList(growable: false);
+    if (targets.isEmpty) return;
+    try {
+      await Future.wait(
+        targets.map(
+          (url) => precacheImage(
+            CachedNetworkImageProvider(url, headers: headers),
+            ctx,
+          ).catchError((Object _) {}),
+        ),
+      ).timeout(timeout, onTimeout: () => const <void>[]);
+    } catch (_) {}
+  }
+
+  /// 统计新列表相对旧快照新增的视频数。
+  static int countAdded(Iterable<String> oldIds, Iterable<String> newIds) {
+    final existing = oldIds.toSet();
+    if (existing.isEmpty) return 0;
+    var added = 0;
+    for (final id in newIds) {
+      if (id.isNotEmpty && !existing.contains(id)) added++;
+    }
+    return added;
+  }
+
+  /// 有新增视频时弹出轻量提示。
+  static void notifyUpdated(int added) {
+    if (added > 0) {
+      AppToast.show('更新了 $added 个视频');
+    }
   }
 }

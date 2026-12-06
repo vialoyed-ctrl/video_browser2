@@ -63,9 +63,15 @@ class Site91Source implements VideoSource {
   /// [baseUrl] 留空表示「尚未选择域名」——由用户在选择对话框里显式指定
   /// （见 [setBaseUrl] / [restoreSelectedDomain]）。刻意不预设候选域名：
   /// 「谁先探测通过就用谁」的结果取决于当时的网络环境，在用户手机上并不可靠。
-  Site91Source({String? baseUrl, Dio? dio})
-    : _baseUrl = _cleanBaseUrl(baseUrl ?? ''),
-      _dio = dio ?? _createDio();
+  Site91Source({
+    String? baseUrl,
+    Dio? dio,
+    Future<VideoDetail> Function(String detailUrl, String html, String? preExtractedStreamUrl)? detailParser,
+  }) : _baseUrl = _cleanBaseUrl(baseUrl ?? ''),
+       _dio = dio ?? _createDio(),
+       _detailParser = detailParser;
+
+  final Future<VideoDetail> Function(String detailUrl, String html, String? preExtractedStreamUrl)? _detailParser;
 
   /// 永久保留的域名。
   ///
@@ -80,6 +86,7 @@ class Site91Source implements VideoSource {
   ///   3. 详情页存在三种模板 `/video/view/`、`/vod/view/`、`/videos/view/`，
   ///      前两者给 m3u8，第三者给 mp4。
   static const List<String> defaultDomains = <String>[
+    'https://www.91tanhua189.sbs',
     'https://www.91porny.com',
   ];
 
@@ -518,9 +525,9 @@ class Site91Source implements VideoSource {
   static Dio _createDio() {
     final dio = Dio(
       BaseOptions(
-        connectTimeout: const Duration(seconds: 20),
-        receiveTimeout: const Duration(seconds: 25),
-        sendTimeout: const Duration(seconds: 20),
+        connectTimeout: const Duration(seconds: 10),
+        receiveTimeout: const Duration(seconds: 20),
+        sendTimeout: const Duration(seconds: 10),
         headers: {
           'User-Agent': _ua,
           'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
@@ -2266,7 +2273,10 @@ class Site91Source implements VideoSource {
   Future<VideoDetail?> waitForDetailEnrichment(String videoIdOrUrl) async {
     final detailUrl = rebaseUrl(_resolveUrl(videoIdOrUrl));
     final job = _detailEnrichmentJobs[detailUrl];
-    if (job != null) return job;
+    if (job != null) {
+      final detail = await job;
+      return identical(_detailCache[detailUrl], detail) ? detail : null;
+    }
     return _detailCache[detailUrl];
   }
 
@@ -2363,12 +2373,14 @@ class Site91Source implements VideoSource {
           ],
         );
         _rememberDetail(detailUrl, quickDetail);
-        final enrichment = _parseDetailHtml(detailUrl, html, quickStreamUrl);
+        final enrichment = (_detailParser ?? _parseDetailHtml)(detailUrl, html, quickStreamUrl);
         _detailEnrichmentJobs[detailUrl] = enrichment;
         unawaited(() async {
           try {
             final enriched = await enrichment;
-            _rememberDetail(detailUrl, enriched);
+            if (identical(_detailCache[detailUrl], quickDetail)) {
+              _rememberDetail(detailUrl, enriched);
+            }
           } catch (e, stack) {
             AppLogger.e('Site91', '后台补充详情异常: $e', e, stack);
           } finally {

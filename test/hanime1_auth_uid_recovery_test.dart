@@ -138,7 +138,7 @@ void main() {
     },
   );
 
-  test('a rejected legacy session clears the stored account', () async {
+  test('a rejected legacy session stays logged out and retains stored credentials', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{
       'hanime1_cookies': 'hanime1_session=guest',
       'hanime1_logged_in': true,
@@ -161,7 +161,7 @@ void main() {
       await auth.isLoggingIn.stream.firstWhere((busy) => !busy);
     }
     expect(auth.isLoggedIn.value, isFalse);
-    expect(prefs.containsKey('hanime1_cookies'), isFalse);
+    expect(prefs.getString('hanime1_cookies'), 'hanime1_session=guest');
   });
 
   test(

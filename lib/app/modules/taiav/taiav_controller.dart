@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import '../../services/disk_swr_cache.dart';
 
 import 'package:get/get.dart';
 
@@ -144,7 +145,29 @@ class TaiavController extends GetxController {
     if (isLoadingHome.value && !forceRefresh) return;
 
     final gen = ++_homeDataGeneration;
-    isLoadingHome.value = true;
+    const homeSnapKey = 'taiav_home_v1';
+    if (homeData.value == null) {
+      final snap = await DiskJsonSnapshotCache.instance.readJson(homeSnapKey);
+      if (!isClosed && snap != null && snap['sections'] is List) {
+        final heroes = (snap['hero'] is List)
+            ? (snap['hero'] as List).whereType<Map>().map((e) => DiskJsonSnapshotCache.decodeCompactVideo(Map<String, dynamic>.from(e))).toList(growable: false)
+            : const <VideoItem>[];
+        final secs = (snap['sections'] as List)
+            .whereType<Map>()
+            .map((m) => TaiAvHomeSection(
+                  title: (m['t'] ?? '').toString(),
+                  morePath: m['m']?.toString(),
+                  items: (m['items'] is List)
+                      ? (m['items'] as List).whereType<Map>().map((e) => DiskJsonSnapshotCache.decodeCompactVideo(Map<String, dynamic>.from(e))).toList(growable: false)
+                      : const <VideoItem>[],
+                ))
+            .toList(growable: false);
+        if (heroes.isNotEmpty || secs.isNotEmpty) {
+          homeData.value = TaiAvHomeData(heroItems: heroes, sections: secs);
+        }
+      }
+    }
+    isLoadingHome.value = homeData.value == null;
     homeError.value = '';
     try {
       final data = await src.fetchHomeData(
@@ -166,6 +189,18 @@ class TaiavController extends GetxController {
         return;
       }
       homeData.value = data;
+      if (data.heroItems.isNotEmpty || data.sections.isNotEmpty) {
+        unawaited(DiskJsonSnapshotCache.instance.writeJson(homeSnapKey, {
+          'hero': data.heroItems.take(8).map(DiskJsonSnapshotCache.encodeCompactVideo).toList(growable: false),
+          'sections': data.sections
+              .map((sec) => {
+                    't': sec.title,
+                    if (sec.morePath != null) 'm': sec.morePath,
+                    'items': sec.items.take(12).map(DiskJsonSnapshotCache.encodeCompactVideo).toList(growable: false),
+                  })
+              .toList(growable: false),
+        }));
+      }
       if (data.heroItems.isNotEmpty && _isTaiavActive) {
         PreloadService.instance.preloadList(data.heroItems, isNewPage: true);
       }
@@ -332,7 +367,24 @@ class TaiavController extends GetxController {
     }
 
     final gen = ++_hotGeneration;
-    isHotLoading.value = true;
+    const hotSnapKey = 'taiav_hot_v1';
+    if (hotItems.isEmpty) {
+      final snap = await DiskJsonSnapshotCache.instance.readJson(hotSnapKey);
+      if (!isClosed && gen == _hotGeneration && snap != null && snap['items'] is List) {
+        final cached = (snap['items'] as List)
+            .whereType<Map>()
+            .map((m) => TaiAvHotItem(
+                  dateBucket: (m['p'] ?? 'week').toString(),
+                  video: DiskJsonSnapshotCache.decodeCompactVideo(Map<String, dynamic>.from(m['v'] as Map)),
+                ))
+            .toList(growable: false);
+        if (cached.isNotEmpty) {
+          hotItems.assignAll(cached);
+          hotVideos.assignAll(cached.map((e) => e.video));
+        }
+      }
+    }
+    isHotLoading.value = hotItems.isEmpty;
     isHotLoadingMore.value = false;
     hotErrorMsg.value = '';
 
@@ -356,6 +408,13 @@ class TaiavController extends GetxController {
 
       if (grouped.isNotEmpty) {
         _hotVisited = true;
+      }
+      if (grouped.isNotEmpty) {
+        unawaited(DiskJsonSnapshotCache.instance.writeJson(hotSnapKey, {
+          'items': grouped
+              .map((e) => {'p': e.period, 'v': DiskJsonSnapshotCache.encodeCompactVideo(e.video)})
+              .toList(growable: false),
+        }));
       }
       _seenHotIds.clear();
       hotItems.assignAll(grouped);

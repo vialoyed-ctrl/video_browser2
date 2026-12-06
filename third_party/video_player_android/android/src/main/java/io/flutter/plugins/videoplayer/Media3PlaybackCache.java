@@ -16,8 +16,7 @@ import androidx.media3.datasource.cache.CacheSpan;
 import androidx.media3.datasource.cache.SimpleCache;
 import androidx.media3.database.StandaloneDatabaseProvider;
 import java.io.File;
-import java.util.NavigableSet;
-import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -169,12 +168,23 @@ final class Media3PlaybackCache {
     void onComplete(long bytes, @Nullable Exception error);
   }
 
-  /** A small mutable LRU evictor so the existing cache-size setting applies. */
+  /** O(log N) mutable LRU evictor backed by a TreeSet to avoid full-cache scans on writes. */
   private static final class MutableLruCacheEvictor implements CacheEvictor {
     private volatile long maxBytes;
+    private final TreeSet<CacheSpan> leastRecentlyUsed;
+    private long currentSize;
 
     MutableLruCacheEvictor(long maxBytes) {
       this.maxBytes = maxBytes;
+      this.leastRecentlyUsed = new TreeSet<>(MutableLruCacheEvictor::compareSpans);
+    }
+
+    private static int compareSpans(CacheSpan lhs, CacheSpan rhs) {
+      long delta = lhs.lastTouchTimestamp - rhs.lastTouchTimestamp;
+      if (delta == 0) {
+        return lhs.compareTo(rhs);
+      }
+      return lhs.lastTouchTimestamp < rhs.lastTouchTimestamp ? -1 : 1;
     }
 
     synchronized void setMaxBytes(Cache cache, long value) {
@@ -186,20 +196,32 @@ final class Media3PlaybackCache {
     public void onCacheInitialized() {}
 
     @Override
-    public void onStartFile(Cache cache, String key, long position, long length) {
-      evict(cache, length == C.LENGTH_UNSET ? 0 : Math.max(0, length));
+    public synchronized void onStartFile(Cache cache, String key, long position, long length) {
+      if (length != C.LENGTH_UNSET && length > 0) {
+        evict(cache, length);
+      }
     }
 
     @Override
-    public void onSpanAdded(Cache cache, CacheSpan span) {
+    public synchronized void onSpanAdded(Cache cache, CacheSpan span) {
+      leastRecentlyUsed.add(span);
+      currentSize += span.length;
       evict(cache, 0);
     }
 
     @Override
-    public void onSpanRemoved(Cache cache, CacheSpan span) {}
+    public synchronized void onSpanRemoved(Cache cache, CacheSpan span) {
+      if (leastRecentlyUsed.remove(span)) {
+        currentSize -= span.length;
+        if (currentSize < 0) currentSize = 0;
+      }
+    }
 
     @Override
-    public void onSpanTouched(Cache cache, CacheSpan oldSpan, CacheSpan newSpan) {}
+    public synchronized void onSpanTouched(Cache cache, CacheSpan oldSpan, CacheSpan newSpan) {
+      onSpanRemoved(cache, oldSpan);
+      onSpanAdded(cache, newSpan);
+    }
 
     @Override
     public boolean requiresCacheSpanTouches() {
@@ -211,19 +233,13 @@ final class Media3PlaybackCache {
     }
 
     private void evict(Cache cache, long incomingBytes) {
-      while (cache.getCacheSpace() + incomingBytes > maxBytes) {
-        CacheSpan oldest = null;
-        Set<String> keys = cache.getKeys();
-        for (String key : keys) {
-          NavigableSet<CacheSpan> spans = cache.getCachedSpans(key);
-          for (CacheSpan span : spans) {
-            if (oldest == null || span.lastTouchTimestamp < oldest.lastTouchTimestamp) {
-              oldest = span;
-            }
-          }
-        }
-        if (oldest == null) return;
+      while (currentSize + incomingBytes > maxBytes && !leastRecentlyUsed.isEmpty()) {
+        CacheSpan oldest = leastRecentlyUsed.first();
         cache.removeSpan(oldest);
+        if (leastRecentlyUsed.contains(oldest)) {
+          leastRecentlyUsed.remove(oldest);
+          currentSize = Math.max(0, currentSize - oldest.length);
+        }
       }
     }
   }

@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_browser/app/data/models/video_item.dart';
 import 'package:video_browser/app/data/sources/site91_source.dart';
 import 'package:video_browser/app/data/sources/site91md_source.dart';
@@ -15,6 +16,7 @@ import 'package:video_browser/app/services/download_service.dart';
 import 'package:video_browser/app/services/preload_service.dart';
 import 'package:video_browser/app/services/user_service.dart';
 import 'package:video_browser/app/widgets/bili_video_card.dart';
+import 'package:video_browser/app/shared/widgets/shimmer_skeleton.dart';
 
 class _FixtureSource extends Site91Source {
   Completer<VideoPage>? pending;
@@ -62,6 +64,7 @@ final fixturePage = VideoPage(
 void main() {
   late int previousPreloadCount;
   setUp(() {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
     Get.testMode = true;
     previousPreloadCount = PreloadService.instance.preloadCount.value;
     PreloadService.instance.preloadCount.value = 0;
@@ -260,7 +263,7 @@ void main() {
     controller.videos.clear();
     controller.loadingFirst.value = true;
     await tester.pump();
-    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(find.byType(ShimmerVideoGrid), findsOneWidget);
     controller.loadingFirst.value = false;
     controller.error.value = 'Fixture error';
     await tester.pump();
@@ -277,7 +280,7 @@ void main() {
       controller.loadingFirst.value = true;
       await tester.pump();
       expect(find.byType(BiliVideoCardV), findsNothing);
-      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.byType(ShimmerVideoGrid), findsOneWidget);
       controller.loadingFirst.value = false;
       controller.error.value = 'Md refresh error';
       await tester.pump();

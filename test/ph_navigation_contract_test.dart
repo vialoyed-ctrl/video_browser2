@@ -86,7 +86,12 @@ class NavigationPhSource extends PornHubSource {
   final starRequests = <String>[];
   final playlistVideoRequests = <String>[];
   @override
-  Future<VideoPage> fetchPathPage(String path, int page) async {
+  Future<VideoPage> fetchPathPage(
+    String path,
+    int page, {
+    bool forceRefresh = false,
+    void Function(VideoPage)? onRevalidated,
+  }) async {
     categoryRequests.add(path);
     return const VideoPage.empty();
   }

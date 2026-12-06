@@ -73,10 +73,17 @@ import '../widgets/hanime1_pagination.dart';
 import 'hanime1_web_login_view.dart';
 
 class Hanime1ProfileTab extends StatefulWidget {
-  const Hanime1ProfileTab({super.key, required this.onSwitchTo91});
+  const Hanime1ProfileTab({
+    super.key,
+    required this.onSwitchTo91,
+    this.hideTabBar = false,
+    this.hideProfileHeader = false,
+  });
 
   /// 「切回 91 影視版面」—— 放在「帳戶設定」弹层里，保持入口不丢。
   final VoidCallback onSwitchTo91;
+  final bool hideTabBar;
+  final bool hideProfileHeader;
 
   @override
   State<Hanime1ProfileTab> createState() => _Hanime1ProfileTabState();
@@ -165,7 +172,7 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
   static const int _dividerAfterIndex = 4;
 
   /// 0 = 首頁（4 个横排总览）；1..4 = 对应的单个横排；5/6 = 创作者分页。
-  int _activeTab = 0;
+  int get _activeTab => Hanime1Controller.to.profileTabIndex.value.clamp(0, 3) + 1;
   final ScrollController _scrollCtrl = ScrollController();
 
   @override
@@ -250,7 +257,8 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
       ),
       slivers: <Widget>[
         // 头部（头像模糊背景 + 资料区 + Tab 条）：仅监听登录态与主资料，不被子分页刷新牵连重建
-        SliverToBoxAdapter(
+        if (!widget.hideProfileHeader)
+          SliverToBoxAdapter(
           child: Obx(
             () => _buildHeader(
               context,
@@ -402,7 +410,8 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
                 ),
 
                 // ---------------- .user-nav-bar ----------------
-                Container(
+                if (!widget.hideTabBar)
+                  Container(
                   decoration: BoxDecoration(
                     border: Border(bottom: BorderSide(color: context.cBorder)),
                   ),
@@ -478,22 +487,8 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
                   color: context.cTextSub,
                 ),
               )
-            : CachedNetworkImage(
-                imageUrl: url,
-                fit: BoxFit.cover,
-                memCacheWidth: 210, // 70dp × 3
-                httpHeaders: const {'Referer': 'https://hanime1.me/'},
-                placeholder: (_, _) => ColoredBox(color: context.cSurfaceAlt),
-                errorWidget: (_, _, _) => Container(
-                  color: context.cSurfaceAlt,
-                  alignment: Alignment.center,
-                  child: Icon(
-                    Icons.person_rounded,
-                    size: 34,
-                    color: context.cTextSub,
-                  ),
-                ),
-              ),
+            : CachedNetworkImage(key: ValueKey(url), imageUrl: url, fit: BoxFit.cover, memCacheWidth: 210, // 70dp × 3
+                httpHeaders: const {'Referer': 'https://hanime1.me/'}, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black)),
       ),
     );
   }
@@ -593,16 +588,9 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
       AppToast.show('「${_tabs[index]}」需在官網創作者後台查看');
       return;
     }
-    setState(() => _activeTab = index);
+    if (index >= 1 && index <= 4) Hanime1Controller.to.selectProfileTab(index - 1);
     if (_scrollCtrl.hasClients && _scrollCtrl.offset > 0) {
       _scrollCtrl.jumpTo(0);
-    }
-
-    // 官网点 Tab 是跳独立分页（每页 60 条），首屏那 12 条只是预览 ——
-    // 所以切进来要真的去抓这一页，否则用户永远只看到 12 条。
-    final key = _tabKeyAt(index);
-    if (key.isNotEmpty) {
-      Hanime1Controller.to.loadUserTab(key);
     }
   }
 
@@ -616,7 +604,23 @@ class _Hanime1ProfileTabState extends State<Hanime1ProfileTab> {
   }) {
     if (!loggedIn) {
       return <Widget>[
-        SliverToBoxAdapter(child: _buildHint('登入後即可查看觀看紀錄、稍後觀看與讚好的影片')),
+        SliverToBoxAdapter(
+          child: Column(
+            children: <Widget>[
+              const SizedBox(height: 60),
+              _buildHint('請點擊右上角用戶圖標登入 Hanime1'),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: 140,
+                child: _buildPill(
+                  label: '立即登入',
+                  filled: true,
+                  onTap: () => _showLoginSheet(context),
+                ),
+              ),
+            ],
+          ),
+        ),
       ];
     }
 
@@ -1238,16 +1242,7 @@ class _BlurredAvatarBackdrop extends StatelessWidget {
                   scale: 1.1, // transform: scale(1.1)
                   child: ImageFiltered(
                     imageFilter: _blurFilter,
-                    child: CachedNetworkImage(
-                      imageUrl: url,
-                      fit: BoxFit.cover,
-                      memCacheWidth: 240,
-                      httpHeaders: const {'Referer': 'https://hanime1.me/'},
-                      placeholder: (_, _) =>
-                          const ColoredBox(color: Color(0xFF000000)),
-                      errorWidget: (_, _, _) =>
-                          const ColoredBox(color: Color(0xFF000000)),
-                    ),
+                    child: CachedNetworkImage(key: ValueKey(url), imageUrl: url, fit: BoxFit.cover, memCacheWidth: 240, httpHeaders: const {'Referer': 'https://hanime1.me/'}, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black)),
                   ),
                 ),
               // 压暗层：原来是一层固定 50% 黑（对应官网 `brightness(.5)`）。

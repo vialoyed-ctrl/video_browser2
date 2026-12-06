@@ -74,7 +74,7 @@ class PornHubCreatorController extends ChangeNotifier {
           : await _source.fetchCreatorVideos(path, page: page);
       if (_disposed || request != _request) return;
       if (result.summary != null && result.items.isEmpty) {
-        throw const PornHubRequestException();
+        throw PornHubRequestException(result.summary!);
       }
       _change(() {
         _lastLoadWasAppend = !reset;
@@ -92,11 +92,13 @@ class PornHubCreatorController extends ChangeNotifier {
         _page = page + 1;
         _loading = false;
       });
-    } catch (_) {
+    } catch (error) {
       if (!_disposed && request == _request) {
         _change(() {
           _loading = false;
-          _error = PornHubSource.requestFailureMessage;
+          _error = error is PornHubRequestException
+              ? error.message
+              : PornHubSource.requestFailureMessage;
         });
       }
     }

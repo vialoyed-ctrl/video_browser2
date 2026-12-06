@@ -11,6 +11,9 @@ import 'package:flutter/material.dart';
 
 import '../../../widgets/video_grid_sliver.dart';
 import '../../../data/models/video_item.dart';
+import '../../../data/sources/pornhub_source.dart';
+import '../../../widgets/retained_page_sliver.dart';
+import '../views/pornhub_site_view.dart';
 import '../../../routes/app_navigator.dart';
 import '../../../widgets/bili_video_card.dart';
 
@@ -40,6 +43,7 @@ class SliverPornHubGrid extends StatelessWidget {
         padding: padding,
         itemBuilder: (context, video) {
           return BiliVideoCardV(
+            key: ValueKey('${video.id}_${video.thumbnailUrl ?? ''}'),
             video: video,
             onTap: () => AppNavigator.toPlayer(video),
             onAuthorTap: () => AppNavigator.toPornHubAuthor(
@@ -65,7 +69,9 @@ class PornHubListFooter extends StatelessWidget {
     this.emptyHint,
     this.isEmpty = false,
     this.currentPage = 1,
+    this.totalPages,
     this.onJump,
+    this.sitePath,
   });
 
   final bool isLoadingMore;
@@ -75,7 +81,9 @@ class PornHubListFooter extends StatelessWidget {
   final String? emptyHint;
   final bool isEmpty;
   final int currentPage;
+  final int? totalPages;
   final ValueChanged<int>? onJump;
+  final String? sitePath;
 
   @override
   Widget build(BuildContext context) {
@@ -93,23 +101,41 @@ class PornHubListFooter extends StatelessWidget {
         ),
       );
     }
-    return AppendPaginationFooter(
+    final footer = AppendPaginationFooter(
       page: currentPage,
+      totalPages: totalPages,
       hasMore: hasMore,
       loading: isLoadingMore,
       error: errorText,
       onJump: onJump,
       onNext: onLoadMore,
     );
+    if (isLoadingMore ||
+        !PornHubSource.isSiteAccessError(errorText) ||
+        !(PageFooterScope.of(context)?.active ?? true)) {
+      return footer;
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        footer,
+        PornHubSiteButton(sitePath: sitePath, onRetry: onLoadMore),
+      ],
+    );
   }
 }
 
 /// 错误 / 空态提示块。
 class PornHubErrorBlock extends StatelessWidget {
-  const PornHubErrorBlock({super.key, required this.message, this.onRetry});
-
+  const PornHubErrorBlock({
+    super.key,
+    required this.message,
+    this.onRetry,
+    this.sitePath,
+  });
   final String message;
   final VoidCallback? onRetry;
+  final String? sitePath;
 
   @override
   Widget build(BuildContext context) {
@@ -137,9 +163,43 @@ class PornHubErrorBlock extends StatelessWidget {
             const SizedBox(height: 14),
             FilledButton.tonal(onPressed: onRetry, child: const Text('重试')),
           ],
+          if (PornHubSource.isSiteAccessError(message))
+            PornHubSiteButton(sitePath: sitePath, onRetry: onRetry),
         ],
         ),
       ),
+    );
+  }
+}
+
+class PornHubSiteButton extends StatelessWidget {
+  const PornHubSiteButton({
+    super.key,
+    required this.sitePath,
+    required this.onRetry,
+  });
+
+  final String? sitePath;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    return TextButton.icon(
+      icon: const Icon(Icons.language),
+      label: const Text('打开站点网页'),
+      onPressed: () async {
+        final home = Uri.parse(PornHubSource.baseUrl);
+        final page = sitePath == null ? home : home.resolve(sitePath!);
+        final retry = await Navigator.of(context).push<bool>(
+          MaterialPageRoute(
+            builder: (_) => PornHubSiteView(
+              url: PornHubSource.isAllowedPageUrl(page.toString()) ? page : home,
+              canRetry: onRetry != null,
+            ),
+          ),
+        );
+        if (retry == true && context.mounted) onRetry?.call();
+      },
     );
   }
 }

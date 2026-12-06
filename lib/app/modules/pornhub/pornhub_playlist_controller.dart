@@ -73,7 +73,7 @@ class PornHubPlaylistController extends ChangeNotifier {
         page: reset ? (targetPage ?? 1) : _page,
       );
       if (_disposed || request != _request) return;
-      if (page.summary == PornHubSource.requestFailureMessage) {
+      if (PornHubSource.isRequestFailure(page.summary)) {
         throw const PornHubRequestException();
       }
       _change(() {

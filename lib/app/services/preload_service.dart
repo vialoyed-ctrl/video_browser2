@@ -159,14 +159,14 @@ class PreloadService {
       if (parsed == null) continue;
       final seconds = parsed > 100000000000 ? parsed ~/ 1000 : parsed;
       if (seconds <= 1000000000) continue; // 不像时间戳，跳过
-      // 留 5 秒余量，避免边界上刚好过期。
-      return seconds <= nowSec + 5;
+      // 留 60 秒余量，避免长缓冲或预载期内签名失效引发 410/403。
+      return seconds <= nowSec + 60;
     }
     if (uri.host.endsWith('.phncdn.com')) {
       final expiry = _hdneaExpRe.firstMatch(uri.queryParameters['hdnea'] ?? '');
       final seconds = int.tryParse(expiry?.group(1) ?? '');
       if (seconds != null && seconds > 1000000000) {
-        return seconds <= nowSec + 5;
+        return seconds <= nowSec + 60;
       }
     }
     return false;
@@ -177,9 +177,54 @@ class PreloadService {
   int _activeResolvers = 0;
   static const int _maxConcurrentResolvers = 2;
   bool _playbackActive = false;
+  bool _isScrolling = false;
+  Timer? _touchPrewarmTimer;
+  Timer? _resolverStaggerTimer;
+  DateTime? _lastThrottledResolveAt;
   String? _hanimePlayerWarmItemId;
   String? _site91PlayerWarmItemId;
   String? _site91PlaybackWarmupItemId;
+
+  final Queue<_NativePreloadRequest> _turboHeadQueue =
+      Queue<_NativePreloadRequest>();
+  final Set<String> _turboHeadScheduled = <String>{};
+  bool _turboHeadActive = false;
+  CancelToken? _turboHeadCancelToken;
+
+  void cacheResolvedUrl(VideoItem item, String streamUrl) {
+    if (streamUrl.isEmpty) return;
+    _setResolvedUrl(item.id, streamUrl);
+    final targetUrl = item.detailUrl ?? item.id;
+    if (targetUrl.isNotEmpty) {
+      _setResolvedUrl(targetUrl, streamUrl);
+    }
+  }
+
+  void scheduleTouchPrewarm(VideoItem item, void Function() onTrigger) {
+    _touchPrewarmTimer?.cancel();
+    _touchPrewarmTimer = Timer(const Duration(milliseconds: 90), () {
+      _touchPrewarmTimer = null;
+      if (_isScrolling) return;
+      onTrigger();
+    });
+  }
+
+  void cancelTouchPrewarm() {
+    _touchPrewarmTimer?.cancel();
+    _touchPrewarmTimer = null;
+  }
+
+  void setScrolling(bool scrolling) {
+    if (_isScrolling == scrolling) return;
+    _isScrolling = scrolling;
+    if (scrolling) {
+      cancelTouchPrewarm();
+    } else if (!_playbackActive) {
+      _pumpResolvers();
+      _pumpNativeHeadPreloads();
+      _pumpTurboHeadPreloads();
+    }
+  }
 
   /// PlayerService installs this after the first frame. It opens one Hanime1
   /// stream silently while the user browses so a later tap can reuse the
@@ -197,9 +242,14 @@ class PreloadService {
   void setPlaybackActive(bool active) {
     _playbackActive = active;
     SmartPreloadService.instance.setPaused(active, 'playback');
-    if (!active) {
+    if (active) {
+      cancelSpeculativeNativePreloads();
+      cancelSpeculativeTurboPreloads();
+    } else {
       _site91PlaybackWarmupItemId = null;
       _pumpResolvers();
+      _pumpNativeHeadPreloads();
+      _pumpTurboHeadPreloads();
       unawaited(_processQueue());
     }
   }
@@ -249,14 +299,12 @@ class PreloadService {
 
   /// Approximate HLS segment duration used to translate the user's segment-count
   /// setting into a native Media3 preload window.
-  static const int _nativeSecondsPerSegment = 8;
 
   static const String _nativePreloadUserAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
   /// 用户已明确点击、正在等待进入播放的条目。
-  String? _nativeFullRequestedId;
 
   /// 已提交「头部窗口」预取的条目。
   final Set<String> _nativeHeadScheduled = <String>{};
@@ -266,49 +314,53 @@ class PreloadService {
       <String, _NativePreloadRequest>{};
 
   /// 已提交「全量」预取的条目。
-  String? _nativeFullScheduledId;
-  String? _nativeFullScheduledUrl;
-  bool _nativeFullActive = false;
-  int _nativeFullRequestGeneration = 0;
   StreamSubscription<Media3PreloadProgress>? _nativeProgressSubscription;
   Timer? _cacheStatsRefreshTimer;
   bool _cacheStatsRefreshInFlight = false;
   bool _cacheStatsRefreshPending = false;
 
   /// 记录用户已明确选定某条目 —— 之后它一旦解析出流地址，就走全量而非头部预取。
-  void markNativeFullRequested(VideoItem item) {
-    _nativeFullRequestedId = item.id;
-  }
-
   /// Reset third-module cache jobs when entering another player route.
   Future<void> resetPornHubNativePreloads() async {
-    _nativeFullRequestGeneration++;
-    _nativeFullRequestedId = null;
-    _nativeFullScheduledId = null;
-    _nativeFullScheduledUrl = null;
-    _nativeFullActive = false;
     _nativeHeadQueue.clear();
     _nativeHeadScheduled.clear();
     _nativeHeadActive.clear();
     await Media3CacheService.cancelAllPreloads();
   }
 
-  Future<void> stopPornHubNativePreload(String? videoId) async {
-    if (videoId == null || _nativeFullScheduledId != videoId) return;
-    _nativeFullRequestGeneration++;
-    _nativeFullRequestedId = null;
-    _nativeFullScheduledId = null;
-    _nativeFullScheduledUrl = null;
-    _nativeFullActive = false;
+  Future<void> stopPornHubNativePreload(String? videoId) =>
+      stopActiveNativePreload(videoId);
+
+  /// Cancel any speculative list head preloads so the active player gets 100% bandwidth.
+  void cancelSpeculativeNativePreloads() {
+    if (!Platform.isAndroid) return;
+    if (_nativeHeadQueue.isEmpty && _nativeHeadActive.isEmpty) return;
+    final activeIds = _nativeHeadActive.keys.toList(growable: false);
+    _nativeHeadQueue.clear();
+    _nativeHeadScheduled.clear();
+    _nativeHeadActive.clear();
+    for (final id in activeIds) {
+      unawaited(Media3CacheService.cancelPreload(id));
+    }
+  }
+
+  void cancelSpeculativeTurboPreloads() {
+    _turboHeadQueue.clear();
+    _turboHeadScheduled.clear();
+    final token = _turboHeadCancelToken;
+    if (token != null && !token.isCancelled) {
+      token.cancel('playback or source changed');
+    }
+  }
+
+  /// Stop full-video background caching when leaving or switching away from a video.
+  Future<void> stopActiveNativePreload(String? videoId) async {
+    if (!Platform.isAndroid) return;
+    if (videoId == null) return;
     await Media3CacheService.cancelPreload(videoId);
   }
 
-  /// 把已解析的真实流地址交给 Android 原生预缓存。
-  ///
-  /// [full] 为 true 或该条目已被用户点击（见 [markNativeFullRequested]）时预取整片，
-  /// 否则只预取一个头部窗口 —— 浏览阶段的投机预取不该吃满带宽。
-  ///
-  /// 非 Android 平台、预加载被关闭、条目不属于当前源、或地址是本地文件时静默跳过。
+  /// 把已解析的真实流地址交给 Android 原生或极速代理预缓存头部窗口。
   void scheduleNativePreload(
     VideoItem item,
     String url, {
@@ -316,46 +368,79 @@ class PreloadService {
     bool playbackStarted = false,
   }) {
     if (!Platform.isAndroid) return;
-    final pageHost = Uri.tryParse(item.detailUrl ?? '')?.host ?? '';
-    final mediaHost = Uri.tryParse(url)?.host ?? '';
-    final isPornHub =
-        pageHost.endsWith('.pornhub.com') || mediaHost.endsWith('.phncdn.com');
-    if (isPornHub) {
-      // Start only after the foreground player is initialized. List warming
-      // resolves URLs without competing with the selected video's cache job.
-      if (!full || !playbackStarted) return;
-    }
+    if (full && !playbackStarted) return;
     if (!_ownedByActiveSource(item)) return;
     if (url.isEmpty || url.startsWith('/') || url.startsWith('file://')) return;
+    if (full || !isPreloadEnabled) return;
 
     final turboEnabled = HlsCacheProxy.instance.isFullSpeedEnabled.value;
-    if (full && !turboEnabled) return;
-    final isFull = turboEnabled && (full || _nativeFullRequestedId == item.id);
-    // Explicitly opened videos always get a full background cache job, even when
-    // speculative list preloading is disabled in settings.
-    if (!isPreloadEnabled && !isFull) return;
-    _ensureNativeProgressListener();
-    if (isFull) {
-      if (_nativeFullScheduledId == item.id &&
-          (!isPornHub || _nativeFullScheduledUrl == url)) {
+    if (turboEnabled) {
+      if (!_turboHeadScheduled.add(item.id)) return;
+      if (_turboHeadQueue.length >= 4) {
+        _turboHeadScheduled.remove(item.id);
         return;
       }
-      _nativeFullScheduledId = item.id;
-      _nativeFullScheduledUrl = url;
-      _nativeFullActive = true;
-      final generation = ++_nativeFullRequestGeneration;
-      // 用户已选定视频：浏览阶段的投机下载此刻是最不值钱的带宽占用，全部让给这一条。
-      _nativeHeadQueue.clear();
-      _nativeHeadScheduled.clear();
-      _nativeHeadActive.clear();
-      unawaited(_startNativeFullPreload(item, url, generation));
+      _turboHeadQueue.addLast(_NativePreloadRequest(item, url));
+      _pumpTurboHeadPreloads();
       return;
     }
 
-    if (_nativeFullScheduledId == item.id) return;
-    if (_nativeFullActive || !_nativeHeadScheduled.add(item.id)) return;
+    _ensureNativeProgressListener();
+    if (!_nativeHeadScheduled.add(item.id)) return;
     _nativeHeadQueue.addLast(_NativePreloadRequest(item, url));
     _pumpNativeHeadPreloads();
+  }
+
+  void _pumpTurboHeadPreloads() {
+    if (_turboHeadActive || _playbackActive || _isScrolling) return;
+    if (!HlsCacheProxy.instance.isFullSpeedEnabled.value) return;
+    if (_turboHeadQueue.isEmpty) return;
+    final request = _turboHeadQueue.removeFirst();
+    if (!_ownedByActiveSource(request.item)) {
+      _pumpTurboHeadPreloads();
+      return;
+    }
+    _turboHeadActive = true;
+    final cancelToken = CancelToken();
+    _turboHeadCancelToken = cancelToken;
+    unawaited(() async {
+      try {
+        final url = request.url;
+        final item = request.item;
+        final isHanimeMp4 =
+            _isHanime1Item(item) && HanimeMp4RangeProxy.isMp4Url(url);
+        if (isHanimeMp4 && HanimeMp4RangeProxy.instance.port > 0) {
+          await HanimeMp4RangeProxy.instance.prefetchInitial(
+            videoId: item.id,
+            url: url,
+            referer: item.detailUrl ?? 'https://hanime1.me/',
+            firstChunkOnly: true,
+          );
+        } else {
+          final isPornHub =
+              url.contains('phncdn') ||
+              url.contains('pornhub') ||
+              (item.detailUrl ?? '').contains('pornhub');
+          final ref = isPornHub
+              ? 'https://cn.pornhub.com/'
+              : (item.detailUrl ?? 'https://91porny.com/');
+          await HlsCacheProxy.instance.prefetchFirstSegment(
+            item,
+            url,
+            referer: ref,
+            segmentCount: 1,
+            cancelToken: cancelToken,
+          );
+        }
+      } catch (_) {
+      } finally {
+        if (identical(_turboHeadCancelToken, cancelToken)) {
+          _turboHeadCancelToken = null;
+        }
+        _turboHeadActive = false;
+        _pumpTurboHeadPreloads();
+      }
+    }());
   }
 
   void _ensureNativeProgressListener() {
@@ -363,18 +448,6 @@ class PreloadService {
       update,
     ) {
       var shouldPump = false;
-      if (update.taskId == _nativeFullScheduledId) {
-        if (update.hasError) {
-          // Permit a later open/tap to retry a failed whole-video download.
-          _nativeFullScheduledId = null;
-          _nativeFullActive = false;
-          shouldPump = true;
-        } else if (update.finished) {
-          _nativeFullActive = false;
-          shouldPump = true;
-        }
-      }
-
       final request = _nativeHeadActive[update.taskId];
       if (request != null && (update.finished || update.hasError)) {
         _nativeHeadActive.remove(update.taskId);
@@ -394,7 +467,7 @@ class PreloadService {
   }
 
   void _pumpNativeHeadPreloads() {
-    if (_nativeFullActive) return;
+    if (_playbackActive || _isScrolling) return;
     while (_nativeHeadActive.length < _maxConcurrentNativeHeadPreloads &&
         _nativeHeadQueue.isNotEmpty) {
       final request = _nativeHeadQueue.removeFirst();
@@ -427,24 +500,6 @@ class PreloadService {
     _pumpNativeHeadPreloads();
   }
 
-  Future<void> _startNativeFullPreload(
-    VideoItem item,
-    String url,
-    int generation,
-  ) async {
-    await Media3CacheService.cancelAllPreloads();
-    if (generation != _nativeFullRequestGeneration ||
-        _nativeFullScheduledId != item.id) {
-      return;
-    }
-    final accepted = await _startNativePreload(item, url, full: true);
-    if (!accepted && generation == _nativeFullRequestGeneration) {
-      _nativeFullScheduledId = null;
-      _nativeFullActive = false;
-      _pumpNativeHeadPreloads();
-    }
-  }
-
   Future<bool> _startNativePreload(
     VideoItem item,
     String url, {
@@ -470,15 +525,14 @@ class PreloadService {
       reqHeaders['Cookie'] = 'age_verified=1; platform=pc';
     }
 
-    final segmentCount = preloadSegmentCount.value.clamp(1, 10).toInt();
     final accepted = await Media3CacheService.preload(
       taskId: item.id,
       url: url,
       isHls: !isMp4,
       headers: reqHeaders,
       userAgent: _nativePreloadUserAgent,
-      durationUs: full ? 0 : segmentCount * _nativeSecondsPerSegment * 1000000,
-      lengthBytes: full ? 0 : HanimeMp4RangeProxy.chunkSize * segmentCount,
+      durationUs: preloadSegmentCount.value * 8 * 1000000,
+      lengthBytes: HanimeMp4RangeProxy.chunkSize,
     );
     AppLogger.i(
       'Preload',
@@ -564,14 +618,6 @@ class PreloadService {
     await HlsCacheProxy.instance.setFullSpeedEnabled(enabled);
     if (enabled || !Platform.isAndroid) return;
 
-    final fullTaskId = _nativeFullScheduledId;
-    _nativeFullRequestGeneration++;
-    _nativeFullRequestedId = null;
-    _nativeFullScheduledId = null;
-    _nativeFullActive = false;
-    if (fullTaskId != null) {
-      await Media3CacheService.cancelPreload(fullTaskId);
-    }
     _pumpNativeHeadPreloads();
   }
 
@@ -705,10 +751,14 @@ class PreloadService {
       );
     }
 
-    // 当 count < 0 时为全页全部视频；否则取前 count 个
-    final targets = (count < 0 || count >= owned.length)
-        ? owned
-        : owned.take(count).toList();
+    final activeId = active?.id ?? '';
+    final maxPerBatch = (activeId == 'site91' || activeId == 'pornhub')
+        ? 3
+        : 6;
+    // 当 count < 0 时为全页全部视频，但列表投机预加载仍需限流保护。
+    final desired = (count < 0 || count >= owned.length) ? owned.length : count;
+    final effectiveCount = math.min(desired, maxPerBatch);
+    final targets = owned.take(effectiveCount).toList();
 
     // Stage 1：立即并发嗅探流地址（轻量文本请求，极速填满内存缓存）
     preResolveStreamUrls(targets, isNewPage: isNewPage);
@@ -745,13 +795,20 @@ class PreloadService {
   void cancelBackgroundResolves() {
     _resolveEpoch++;
     _resolveQueue.clear();
+    _resolverStaggerTimer?.cancel();
+    _resolverStaggerTimer = null;
     _site91PlaybackWarmupItemId = null;
+    cancelSpeculativeTurboPreloads();
   }
 
   /// Stage 1：受并发数限制的流地址预嗅探池。
   void preResolveStreamUrls(List<VideoItem> items, {bool isNewPage = true}) {
     if (!isPreloadEnabled) return;
-    final topItems = items.take(8).toList(growable: false);
+    final sourceId = Get.isRegistered<VideoSource>()
+        ? Get.find<VideoSource>().id
+        : '';
+    final limit = (sourceId == 'site91' || sourceId == 'pornhub') ? 3 : 6;
+    final topItems = items.take(limit).toList(growable: false);
     if (topItems.isEmpty) return;
     if (isNewPage) {
       _resolveQueue.clear();
@@ -801,12 +858,31 @@ class PreloadService {
   }
 
   void _pumpResolvers() {
-    while (_activeResolvers < (_playbackActive ? 1 : _maxConcurrentResolvers) &&
-        _resolveQueue.isNotEmpty) {
+    if (_isScrolling && !_playbackActive) return;
+    final sourceId = Get.isRegistered<VideoSource>()
+        ? Get.find<VideoSource>().id
+        : '';
+    final isRateLimitedHost = sourceId == 'site91' || sourceId == 'pornhub';
+    final maxConcurrent = _playbackActive
+        ? 1
+        : (isRateLimitedHost ? 1 : _maxConcurrentResolvers);
+    while (_activeResolvers < maxConcurrent && _resolveQueue.isNotEmpty) {
       if (_playbackActive) {
         final warmupId = _site91PlaybackWarmupItemId;
         if (warmupId == null || _resolveQueue.first.id != warmupId) return;
         _site91PlaybackWarmupItemId = null;
+      }
+      if (isRateLimitedHost && !_playbackActive && _lastThrottledResolveAt != null) {
+        final elapsed = DateTime.now().difference(_lastThrottledResolveAt!);
+        const spacing = Duration(milliseconds: 1200);
+        if (elapsed < spacing) {
+          _resolverStaggerTimer?.cancel();
+          _resolverStaggerTimer = Timer(spacing - elapsed, () {
+            _resolverStaggerTimer = null;
+            _pumpResolvers();
+          });
+          return;
+        }
       }
       final item = _resolveQueue.removeFirst();
       final key = item.id;
@@ -814,6 +890,9 @@ class PreloadService {
       if (cached != null && cached.isNotEmpty) continue;
       if (_resolvingIds.contains(key)) continue;
 
+      if (isRateLimitedHost && !_playbackActive) {
+        _lastThrottledResolveAt = DateTime.now();
+      }
       _resolvingIds.add(key);
       _activeResolvers++;
       _resolveItemStreamUrl(item).whenComplete(() {
@@ -861,15 +940,9 @@ class PreloadService {
   /// 卡片触摸按下时即刻预热（将该视频插入嗅探与切片队列绝对最高优先级）
   void touchDown(VideoItem item) {
     if (!_ownedByActiveSource(item)) return;
-    // 用户已经明确点开这一条：标记为「全量预取」，并在地址已知时立刻开工。
-    // 地址未知的情况由 Stage 1 解析完成后的 scheduleNativePreload 接续。
-    if (HlsCacheProxy.instance.isFullSpeedEnabled.value) {
-      markNativeFullRequested(item);
-      final knownUrl = getCachedHlsUrl(item);
-      if (knownUrl != null && knownUrl.isNotEmpty) {
-        scheduleNativePreload(item, knownUrl, full: true);
-      }
-    }
+    // 用户已明确点开这一条：立刻清退列表投机预加载，把全部带宽让给首帧起播。
+    // 全量缓存会在首帧推进后再启动，避免抢占冷启动连接与缓存锁。
+    cancelSpeculativeNativePreloads();
     if (_isHanime1Item(item)) {
       // Hanime1 uses progressive MP4. Its stream URL is resolved in Stage 1;
       // the native player is silently pre-opened for only the first visible
@@ -885,6 +958,12 @@ class PreloadService {
         _pumpResolvers();
       }
       return;
+    }
+    // Android 上也要对所有源优先插队解析流地址（Stage 1），消除按下到进播放页的空窗期。
+    if (getCachedHlsUrl(item) == null && !_resolvingIds.contains(item.id)) {
+      _resolveQueue.removeWhere((x) => x.id == item.id);
+      _resolveQueue.addFirst(item);
+      _pumpResolvers();
     }
     if (!isPreloadEnabled) return;
     // Android's Media3 cache is filled by the actual pre-open/player request.
@@ -1232,7 +1311,9 @@ class PreloadService {
 
     final maxBytes = maxCacheSizeMB.value * 1024 * 1024;
     var localCacheBytes = await _getLocalCacheSize();
-    if (localCacheBytes <= maxBytes) {
+    final nativeBytes = await Media3CacheService.getCacheSizeBytes() ?? 0;
+    final targetLocalMax = math.max(0, maxBytes - nativeBytes);
+    if (localCacheBytes <= targetLocalMax) {
       await _refreshDisplayedCacheSize(localBytes: localCacheBytes);
       return;
     }
@@ -1253,7 +1334,7 @@ class PreloadService {
       });
 
       for (final dir in subDirs) {
-        if (localCacheBytes <= maxBytes) break;
+        if (localCacheBytes <= targetLocalMax) break;
         final size = await _getDirSize(dir);
         try {
           await dir.delete(recursive: true);
@@ -1292,10 +1373,6 @@ class PreloadService {
     _nativeHeadQueue.clear();
     _nativeHeadScheduled.clear();
     _nativeHeadActive.clear();
-    _nativeFullRequestedId = null;
-    _nativeFullScheduledId = null;
-    _nativeFullActive = false;
-    _nativeFullRequestGeneration++;
     await _refreshDisplayedCacheSize(localBytes: 0);
     AppLogger.i('Preload', '预加载缓存已彻底清空');
   }

@@ -32,15 +32,18 @@ import '../../core/app_logger.dart';
 import '../../services/background_decode_transformer.dart';
 import '../../services/disk_swr_cache.dart';
 import '../../services/pornhub_auth_service.dart';
+import '../../services/pornhub_verification_session.dart';
 import '../models/pornhub_models.dart';
 import '../models/video_item.dart';
 import 'video_source.dart';
 
 class PornHubRequestException implements Exception {
-  const PornHubRequestException();
+  const PornHubRequestException([this.message = PornHubSource.requestFailureMessage]);
+
+  final String message;
 
   @override
-  String toString() => PornHubSource.requestFailureMessage;
+  String toString() => message;
 }
 
 class PornHubBrowseData {
@@ -190,14 +193,30 @@ class PornHubCategories {
 }
 
 class PornHubSource implements VideoSource {
-  PornHubSource({Dio? dio}) : _dio = dio ?? _createDio() {
+  PornHubSource({
+    Dio? dio,
+    PornHubVerificationSession? verificationSession,
+  }) : _dio = dio ?? _createDio(),
+       _verificationSession = verificationSession ?? PornHubVerificationSession() {
     // HTML decoding must never consume binary streams or cast JSON as HTML.
     _mediaDio = Dio(_dio.options.copyWith())
       ..httpClientAdapter = _dio.httpClientAdapter;
   }
 
+  final PornHubVerificationSession _verificationSession;
+
   static const String baseUrl = 'https://cn.pornhub.com';
   static const String requestFailureMessage = '网络请求失败，请检查网络后重试';
+  static const String verificationFailureMessage = '站点要求浏览器验证，请打开站点网页';
+  static const String forbiddenFailureMessage = '站点拒绝了请求（HTTP 403）';
+  static const String rateLimitFailureMessage = '请求过于频繁，请稍后再试';
+  static const String loginRequiredMessage = '请先登录 PornHub';
+
+  static bool isSiteAccessError(String? message) =>
+      message == verificationFailureMessage || message == forbiddenFailureMessage;
+
+  static bool isRequestFailure(String? message) =>
+      message == requestFailureMessage || message == rateLimitFailureMessage || message == loginRequiredMessage || isSiteAccessError(message);
   static const String defaultUserAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
   static const String playbackUserAgent =
@@ -332,7 +351,7 @@ class PornHubSource implements VideoSource {
     variants.where((variant) => !_isExpiredUrl(variant.url)),
   );
 
-  static bool _isAllowedPageUrl(String rawUrl) {
+  static bool isAllowedPageUrl(String rawUrl) {
     final uri = Uri.tryParse(rawUrl);
     return uri != null &&
         uri.isAbsolute &&
@@ -961,9 +980,27 @@ class PornHubSource implements VideoSource {
     String url, {
     CancelToken? cancelToken,
     bool playback = false,
-    bool anonymous = false,
+    bool anonymous = true,
     bool allowEmpty = false,
     String? playbackAgent,
+  }) async => (await _getHtmlResult(
+    url,
+    cancelToken: cancelToken,
+    playback: playback,
+    anonymous: anonymous,
+    allowEmpty: allowEmpty,
+    playbackAgent: playbackAgent,
+  )).html;
+
+
+  Future<({String? html, String? accessError})> _getHtmlResult(
+    String url, {
+    CancelToken? cancelToken,
+    bool playback = false,
+    bool anonymous = true,
+    bool allowEmpty = false,
+    String? playbackAgent,
+    bool requireAuthenticatedPage = false,
   }) async {
     _ensureAccountSession();
     final account = _currentAccountStamp;
@@ -973,14 +1010,29 @@ class PornHubSource implements VideoSource {
       playbackAgent: playbackAgent,
     );
     final safeLabel = _safeUrlLabel(url);
-    if (!_isAllowedPageUrl(url)) {
+    if (!isAllowedPageUrl(url)) {
       AppLogger.w('PornHub', '拒绝非 HTTPS 或非本站页面请求: $safeLabel');
-      return null;
+      return (html: null, accessError: null);
+    }
+    final guestWebViewAllowed = !anonymous ||
+        await _verificationSession.canUseForGuest(Uri.parse(url));
+    final initialCookie = guestWebViewAllowed
+        ? await _verificationSession.read(Uri.parse(url))
+        : null;
+    if (initialCookie != null) {
+      headers['Cookie'] = PornHubVerificationSession.merge(
+        headers['Cookie'] ?? '',
+        initialCookie,
+      );
+    }
+    if (!anonymous && account != _currentAccountStamp) {
+      return (html: null, accessError: null);
     }
     final sw = Stopwatch()..start();
     AppLogger.i('PornHub', 'GET 开始: $safeLabel');
     try {
       var requestUrl = url;
+      var retriedVerification = false;
       for (var redirect = 0; redirect <= 3; redirect++) {
         // Disable automatic redirects so session cookies are only sent to
         // explicitly approved PornHub hosts.
@@ -988,7 +1040,11 @@ class PornHubSource implements VideoSource {
         final resp = await _dio
             .get<String>(
               requestUrl,
-              options: Options(headers: headers, followRedirects: false),
+              options: Options(
+                headers: headers,
+                followRedirects: false,
+                validateStatus: (status) => status != null && status < 500,
+              ),
               cancelToken: reqToken,
             )
             .timeout(
@@ -998,15 +1054,18 @@ class PornHubSource implements VideoSource {
                 throw TimeoutException('PornHub GET timeout', const Duration(seconds: 15));
               },
             );
-        if (!anonymous && account != _currentAccountStamp) return null;
+        if (!anonymous && account != _currentAccountStamp) return (html: null, accessError: null);
         final status = resp.statusCode ?? 0;
         if (status >= 300 && status < 400) {
           final location = resp.headers.value('location');
-          if (location == null || redirect == 3) return null;
+          if (location == null || redirect == 3) return (html: null, accessError: null);
           requestUrl = Uri.parse(requestUrl).resolve(location).toString();
-          if (!_isAllowedPageUrl(requestUrl)) {
+          if (requireAuthenticatedPage && Uri.parse(requestUrl).path.toLowerCase().contains('login')) {
+            return (html: null, accessError: loginRequiredMessage);
+          }
+          if (!isAllowedPageUrl(requestUrl)) {
             AppLogger.w('PornHub', '拒绝跳转到非本站地址: ${_safeUrlLabel(requestUrl)}');
-            return null;
+            return (html: null, accessError: null);
           }
           continue;
         }
@@ -1017,25 +1076,69 @@ class PornHubSource implements VideoSource {
           'GET 完成: HTTP $status bytes=${data?.length} '
               '耗时=${sw.elapsedMilliseconds}ms',
         );
-        // **必须按状态码判失败**：Dio 放行了 404，否则错误页里的推荐卡片
-        // 会被误解析进列表。
+        if (data != null &&
+            data.length < 12000 &&
+            data.contains('leastFactor') &&
+            data.contains('document.cookie')) {
+          AppLogger.w('PornHub', '当前网络节点触发站点验证页: $safeLabel');
+          if (!retriedVerification && !requireAuthenticatedPage &&
+              guestWebViewAllowed &&
+              !playback &&
+              cancelToken?.isCancelled != true) {
+            retriedVerification = true;
+            final cookie = await _verificationSession.verify(
+              Uri.parse(requestUrl),
+              defaultUserAgent,
+            );
+            if (!anonymous && account != _currentAccountStamp) {
+              return (html: null, accessError: null);
+            }
+            if (cookie != null && cancelToken?.isCancelled != true) {
+              headers['Cookie'] = PornHubVerificationSession.merge(
+                headers['Cookie'] ?? '',
+                cookie,
+              );
+              redirect--;
+              continue;
+            }
+          }
+          return (html: null, accessError: verificationFailureMessage);
+        }
+        // A rejected page must never be parsed as a list.
         if (status >= 400) {
           AppLogger.w('PornHub', 'HTTP $status，按失败处理: $safeLabel');
-          return null;
+          return (
+            html: null,
+            accessError: status == 403 ? forbiddenFailureMessage : status == 429 ? rateLimitFailureMessage : (requireAuthenticatedPage && status == 401) ? loginRequiredMessage : null,
+          );
         }
-        if (data == null || (data.isEmpty && !allowEmpty)) return null;
-        return data;
+        if (requireAuthenticatedPage && data != null) {
+          final lower = data.toLowerCase();
+          if (lower.contains('cf-chl-') ||
+              lower.contains('just a moment') ||
+              lower.contains('verify you are human')) {
+            return (html: null, accessError: verificationFailureMessage);
+          }
+        }
+        if (data == null || (data.isEmpty && !allowEmpty)) {
+          return (html: null, accessError: null);
+        }
+        return (html: data, accessError: null);
       }
-      return null;
+      return (html: null, accessError: null);
     } on DioException catch (e, stack) {
-      if (CancelToken.isCancel(e)) return null;
+      if (CancelToken.isCancel(e)) return (html: null, accessError: null);
+      if (e.response?.statusCode == 403) {
+        AppLogger.w('PornHub', 'HTTP 403，按失败处理: $safeLabel');
+        return (html: null, accessError: forbiddenFailureMessage);
+      }
       AppLogger.e(
         'PornHub',
         'GET 失败(耗时=${sw.elapsedMilliseconds}ms) $safeLabel (${e.type.name})',
         null,
         stack,
       );
-      return null;
+      return (html: null, accessError: null);
     } catch (e, stack) {
       AppLogger.e(
         'PornHub',
@@ -1043,16 +1146,16 @@ class PornHubSource implements VideoSource {
         null,
         stack,
       );
-      return null;
+      return (html: null, accessError: null);
     }
   }
 
-  static VideoPage _failedPage(int page) => VideoPage(
+  VideoPage _failedPage(int page, [String? accessError]) => VideoPage(
     items: const <VideoItem>[],
     page: page,
     hasMore: true,
     totalPages: page,
-    summary: requestFailureMessage,
+    summary: accessError ?? requestFailureMessage,
   );
 
   String _pageUrl(String path, int page) {
@@ -1096,8 +1199,9 @@ class PornHubSource implements VideoSource {
 
     final epoch = _accountEpoch;
     final task = () async {
-      final html = await _getHtml(url);
-      if (html == null) return _failedPage(page);
+      final response = await _getHtmlResult(url);
+      final html = response.html;
+      if (html == null) return _failedPage(page, response.accessError);
       final items = await _runParseCardsSliced(html);
       final result = VideoPage(
         items: items,
@@ -1189,12 +1293,18 @@ class PornHubSource implements VideoSource {
   /// Refresh a rejected CDN route before passing it to the native player.
   static const int _detailAttempts = 3;
 
-  /// Called only when the player is explicitly opened. Background resolution is anonymous.
+  /// Record only an explicitly opened video in the website account.
   Future<void> markWatched(String videoId) async {
     if (!isLoggedIn) return;
-    _extraCache.remove(_normalizeKey(videoId));
-    _extraCache.remove(videoId);
-    await fetchDetailExtra(videoId, forceRefresh: true);
+    final key = _normalizeKey(videoId);
+    final isClip = key.startsWith(_clipIdPrefix);
+    final rawId = isClip ? key.substring(_clipIdPrefix.length) : key;
+    final parsed = Uri.tryParse(rawId);
+    final url = parsed != null && parsed.hasAuthority
+        ? (isAllowedPageUrl(rawId) ? rawId : null)
+        : '$baseUrl/${isClip ? 'view_clip.php' : 'view_video.php'}'
+            '?viewkey=${Uri.encodeQueryComponent(rawId)}';
+    if (url != null) await _getHtml(url, anonymous: false);
   }
 
   @override
@@ -1285,7 +1395,7 @@ class PornHubSource implements VideoSource {
     final rawId = isClip ? videoId.substring(_clipIdPrefix.length) : videoId;
     final parsed = Uri.tryParse(rawId);
     final url = parsed != null && parsed.hasAuthority
-        ? (_isAllowedPageUrl(rawId) ? rawId : null)
+        ? (isAllowedPageUrl(rawId) ? rawId : null)
         : '$baseUrl/${isClip ? 'view_clip.php' : 'view_video.php'}'
               '?viewkey=${Uri.encodeQueryComponent(rawId)}';
     if (url == null) {
@@ -1388,19 +1498,12 @@ class PornHubSource implements VideoSource {
         })
         .toList(growable: false);
     final preferred = variants.first;
-    if (!await _isPlayablePlaylist(preferred.url, cancelToken: cancelToken)) {
-      // A 410 on one quality also affects the other qualities on that CDN.
-      // Fetch a new signed route instead of waiting for four native failures.
-      return null;
-    }
+    // 不再在起播前用 Dart 串行探活 m3u8（4s 超时或 302 跳转会误判并重下 1MB 网页）；
+    // 若遇真正 410/404，由 PlayerController 自带的 5 条备用清晰度与刷新机制秒级切换。
 
-    // 相关推荐：详情页里的同构卡片，排除当前视频自身。
+    // 相关推荐由播放页信息面板的 fetchDetailExtra 统一提供，这里不再阻塞起播前解析 1MB+ HTML。
     final normId = _normalizeKey(videoId);
-    final related = (await _runParseCardsSliced(html))
-        .where((item) => item.id != normId && item.id != videoId)
-        .take(24)
-        .toList(growable: false);
-    AppLogger.i('PornHub', '相关推荐解析完成: ${related.length} 条（即将返回 detail）');
+    const related = <VideoItem>[];
 
     final detail = VideoDetail(
       video: VideoItem(
@@ -1464,32 +1567,31 @@ class PornHubSource implements VideoSource {
     CancelToken? cancelToken,
     String? playbackAgent,
   }) async {
-    final result = <Map<String, dynamic>>[];
-    final endpoints = <String>{};
-    final futures = <Future<List<Map<String, dynamic>>>>[];
+    final direct = <Map<String, dynamic>>[];
+    final remoteDefs = <({int rank, bool isHls, String url})>[];
+    final seenEndpoints = <String>{};
     for (final definition in definitions) {
       final raw = definition['videoUrl'];
       final uri = raw is String ? Uri.tryParse(raw) : null;
       if (uri?.path != '/video/get_media') {
-        result.add(definition);
+        direct.add(definition);
         continue;
       }
-      if (!_isAllowedPageUrl(raw as String) || !endpoints.add(raw)) continue;
-      futures.add(
-        _fetchMediaDefinitionEndpoint(
-          raw,
-          cancelToken: cancelToken,
-          playbackAgent: playbackAgent,
-        ),
+      if (!isAllowedPageUrl(raw as String) || !seenEndpoints.add(raw)) continue;
+      final rank = _qualityRank(definition['quality']);
+      final isHls = definition['format'] == 'hls';
+      remoteDefs.add((rank: rank, isHls: isHls, url: raw));
+    }
+    for (final endpoint in remoteDefs) {
+      if (cancelToken?.isCancelled ?? false) break;
+      final resolved = await _fetchMediaDefinitionEndpoint(
+        endpoint.url,
+        cancelToken: cancelToken,
+        playbackAgent: playbackAgent,
       );
+      direct.addAll(resolved);
     }
-    if (futures.isNotEmpty) {
-      final resolved = await Future.wait(futures);
-      for (final entries in resolved) {
-        result.addAll(entries);
-      }
-    }
-    return result;
+    return direct;
   }
 
   Future<List<Map<String, dynamic>>> _fetchMediaDefinitionEndpoint(
@@ -1542,6 +1644,7 @@ class PornHubSource implements VideoSource {
     }
   }
 
+  // ignore: unused_element
   Future<bool> _isPlayablePlaylist(
     String url, {
     CancelToken? cancelToken,
@@ -1705,17 +1808,21 @@ class PornHubSource implements VideoSource {
         summary: '请先登录 PornHub',
       );
     }
-    return _fetchList('/users/$name/videos/favorites', page);
+    return _fetchList('/users/$name/videos/favorites', page, authenticated: true);
   }
 
   /// 官网账号的观看历史。只读取这个列表，不导入本机记录。
   Future<VideoPage> fetchHistory({int page = 1}) async {
     final name = currentUserName;
     if (name.isEmpty) return const VideoPage.empty();
-    final html = await _getHtml(
+    final response = await _getHtmlResult(
       _pageUrl('/users/${Uri.encodeComponent(name)}/videos/recent', page),
+      anonymous: false,
     );
-    if (html == null || _isUnavailableListPage(html)) return _failedPage(page);
+    final html = response.html;
+    if (html == null || _isUnavailableListPage(html)) {
+      return _failedPage(page, response.accessError);
+    }
     final items = await Isolate.run(() {
       final stripped = _stripHeaderMenus(html);
       final doc = html_parser.parse(stripped);
@@ -1750,23 +1857,62 @@ class PornHubSource implements VideoSource {
   ///
   /// 与「我收藏的片单」是同一种卡片（`li#playlist_`），解析完全共用，
   /// 只是路径不同，所以直接转调 [fetchPlaylists]。
-  Future<List<PornHubPlaylist>> fetchPublicPlaylists({int page = 1}) async {
+  List<PornHubPlaylist>? _publicPlaylistsCache;
+  DateTime? _publicPlaylistsCachedAt;
+  String? _publicPlaylistsCacheAccount;
+  Future<List<PornHubPlaylist>>? _publicPlaylistsInFlight;
+  static const Duration _publicPlaylistsCacheTtl = Duration(minutes: 10);
+
+  Future<List<PornHubPlaylist>> fetchPublicPlaylists({
+    int page = 1,
+    bool forceRefresh = false,
+  }) async {
     final name = currentUserName;
     if (name.isEmpty) return const <PornHubPlaylist>[];
     final account = _currentAccountStamp;
-    final results = await Future.wait([
-      fetchPlaylists(page: page, path: '/users/$name/playlists/public'),
-      fetchPlaylists(page: page, path: '/users/$name/playlists/private'),
-    ]);
-    if (account != _currentAccountStamp) throw const PornHubRequestException();
-    final public = results[0];
-    final private = results[1];
-    final seen = <String>{};
-    final combined = [
-      ...public,
-      ...private,
-    ].where((p) => seen.add(p.id)).toList();
-    return combined;
+    if (page == 1 && !forceRefresh) {
+      final cached = _publicPlaylistsCache;
+      final cachedAt = _publicPlaylistsCachedAt;
+      if (cached != null &&
+          cachedAt != null &&
+          _publicPlaylistsCacheAccount == account &&
+          DateTime.now().difference(cachedAt) < _publicPlaylistsCacheTtl) {
+        return cached;
+      }
+      final inFlight = _publicPlaylistsInFlight;
+      if (inFlight != null) return inFlight;
+    }
+    final task = () async {
+      final results = await Future.wait([
+        fetchPlaylists(page: page, path: '/users/$name/playlists/public'),
+        fetchPlaylists(page: page, path: '/users/$name/playlists/private'),
+      ]);
+      if (account != _currentAccountStamp) {
+        throw const PornHubRequestException();
+      }
+      final public = results[0];
+      final private = results[1];
+      final seen = <String>{};
+      final combined = [
+        ...public,
+        ...private,
+      ].where((p) => seen.add(p.id)).toList();
+      if (page == 1) {
+        _publicPlaylistsCache = combined;
+        _publicPlaylistsCachedAt = DateTime.now();
+        _publicPlaylistsCacheAccount = account;
+      }
+      return combined;
+    }();
+    if (page == 1) {
+      _publicPlaylistsInFlight = task;
+      task.whenComplete(() {
+        if (identical(_publicPlaylistsInFlight, task)) {
+          _publicPlaylistsInFlight = null;
+        }
+      });
+    }
+    return task;
   }
 
   /// 订阅的创作者列表：`/users/<name>/subscriptions`
@@ -1782,7 +1928,8 @@ class PornHubSource implements VideoSource {
     final name = userName.trim();
     if (name.isEmpty) return const <PornHubSubscription>[];
     final encoded = Uri.encodeComponent(name);
-    final html = await _getHtml('$baseUrl/users/$encoded/subscriptions');
+    final response = await _getHtmlResult('$baseUrl/users/$encoded/subscriptions', anonymous: false);
+    final html = response.html;
     if (html != null) {
       final items = await Isolate.run(() => _parseSubscriptionItems(html));
       if (items.isNotEmpty) return items;
@@ -1791,20 +1938,9 @@ class PornHubSource implements VideoSource {
       }
     }
 
-    // Fallback: extract subscribed creator links from authenticated /subscriptions page
-    try {
-      final feedHtml = await _getHtml('$baseUrl/subscriptions');
-      if (feedHtml != null) {
-        final fallback = await Isolate.run(
-          () => _parseCreatorsFromSubscriptionsPage(feedHtml),
-        );
-        if (fallback.isNotEmpty) return fallback;
-      }
-    } catch (_) {
-      // Ignore fallback error and degrade gracefully so /subscriptions feed can still load.
+    if (html == null) {
+      throw PornHubRequestException(response.accessError ?? requestFailureMessage);
     }
-
-    if (html == null) throw const PornHubRequestException();
     return const <PornHubSubscription>[];
   }
 
@@ -1869,45 +2005,6 @@ class PornHubSource implements VideoSource {
           path: href,
           avatarUrl: avatar,
           userId: link?.attributes['data-userid'] ?? '',
-        ),
-      );
-    }
-    return result;
-  }
-
-  /// 从已登录的 `/subscriptions` 页面侧栏或卡片提取已订阅创作者作为兜底。
-  static List<PornHubSubscription> _parseCreatorsFromSubscriptionsPage(
-    String html,
-  ) {
-    if (html.trim().isEmpty) return const <PornHubSubscription>[];
-    final doc = html_parser.parse(html);
-    final result = <PornHubSubscription>[];
-    final seen = <String>{};
-    final anchors = doc.querySelectorAll(
-      'aside a[href*="/model/"], aside a[href*="/pornstar/"], aside a[href*="/users/"], '
-      '.subscriptions a[href*="/model/"], .subscriptions a[href*="/pornstar/"], .subscriptions a[href*="/users/"], '
-      'a.usernameLink, a.userLink',
-    );
-    for (final a in anchors) {
-      if (result.length >= 200) break;
-      final href = _normalizeCreatorPath(a.attributes['href']);
-      if (href == null || !seen.add(href)) continue;
-      var name = _text(a);
-      if (name.isEmpty) name = (a.attributes['title'] ?? '').trim();
-      if (name.isEmpty) name = _extractCreatorHandle(href) ?? '';
-      if (name.isEmpty) continue;
-      final img = a.querySelector('img') ?? a.parent?.querySelector('img');
-      final avatar =
-          img?.attributes['data-src'] ??
-          img?.attributes['data-original'] ??
-          img?.attributes['data-image'] ??
-          img?.attributes['src'];
-      result.add(
-        PornHubSubscription(
-          name: name,
-          path: href,
-          avatarUrl: avatar,
-          userId: a.attributes['data-userid'] ?? '',
         ),
       );
     }
@@ -1997,7 +2094,10 @@ class PornHubSource implements VideoSource {
         _creatorWinningPath[creatorPath] = u;
         return res;
       }
-      if (res.summary != null) failed ??= res;
+      if (res.summary != null &&
+          (failed == null || res.summary == verificationFailureMessage)) {
+        failed = res;
+      }
     }
     return failed ?? const VideoPage.empty();
   }
@@ -2049,21 +2149,14 @@ class PornHubSource implements VideoSource {
     return int.tryParse((m.group(1) ?? m.group(2))!.replaceAll(',', ''));
   }
 
-  /// 官方「订阅」视频流：`/subscriptions`（需登录）。
-  ///
-  /// 用户要求用它来当「全部订阅」的数据源（替代「52 个创作者逐个聚合」）：
-  /// 官方这一页本身就是按时间倒序的订阅视频流，且 `?page=N` 分页，
-  /// 一次请求就能拿到一页，比聚合 52 个创作者轻得多。
-  Future<VideoPage> fetchSubscriptionsFeed({int page = 1}) async {
-    if (!isLoggedIn) {
-      return const VideoPage(
-        items: <VideoItem>[],
-        page: 1,
-        hasMore: false,
-        summary: '请先登录 PornHub',
-      );
+  /// 当前账号的官网订阅视频流；按站点页码加载，不抓取创作者主页。
+  Future<VideoPage> fetchSubscriptionsFeed({int page = 1}) {
+    if (!Get.isRegistered<PornHubAuthService>() ||
+        !PornHubAuthService.to.isLoggedIn.value) {
+      return Future.value(_failedPage(page, loginRequiredMessage));
     }
-    return _fetchList('/subscriptions', page);
+    return _fetchList('/subscriptions', page,
+        authenticated: true, requireAuthenticatedPage: true);
   }
 
   /// 由创作者主页路径推出其「视频列表」路径。**model 与 pornstar 不一样**（实测）：
@@ -2112,8 +2205,9 @@ class PornHubSource implements VideoSource {
   }) async {
     final path = clipsPathOf(creatorPath);
     if (path.isEmpty) return const VideoPage.empty();
-    final html = await _getHtml(_pageUrl(path, page));
-    if (html == null) return _failedPage(page);
+    final response = await _getHtmlResult(_pageUrl(path, page));
+    final html = response.html;
+    if (html == null) return _failedPage(page, response.accessError);
     final items = await Isolate.run(() => _parseClipsSliced(html));
     if (items.isEmpty && _isUnavailableListPage(html)) return _failedPage(page);
     return VideoPage(
@@ -2242,10 +2336,20 @@ class PornHubSource implements VideoSource {
       _fetchList('/users/$userName/videos', page);
 
   /// 通用列表抓取（分页拼接与解析与主列表一致）。
-  Future<VideoPage> _fetchList(String path, int page) async {
-    final html = await _getHtml(_pageUrl(path, page));
-    if (html == null) return _failedPage(page);
-    final parsed = await Isolate.run(() => _parseListPageInIsolate(html, page));
+  Future<VideoPage> _fetchList(
+    String path,
+    int page, {
+    bool authenticated = false,
+    bool requireAuthenticatedPage = false,
+  }) async {
+    final response = await _getHtmlResult(
+      _pageUrl(path, page),
+      anonymous: !authenticated,
+      requireAuthenticatedPage: requireAuthenticatedPage,
+    );
+    final html = response.html;
+    if (html == null) return _failedPage(page, response.accessError);
+    final parsed = await Isolate.run(() => _parseListPageInIsolate(html, page, officialSubscription: requireAuthenticatedPage));
     if (parsed.unavailable) return _failedPage(page);
     return VideoPage(
       items: parsed.items,
@@ -2262,7 +2366,7 @@ class PornHubSource implements VideoSource {
     bool hasNext,
     int totalItems,
   })
-  _parseListPageInIsolate(String html, int page) {
+  _parseListPageInIsolate(String html, int page, {bool officialSubscription = false}) {
     final items = _parseCardsSliced(html);
     if (items.isEmpty && _isUnavailableListPage(html)) {
       return (
@@ -2272,7 +2376,7 @@ class PornHubSource implements VideoSource {
         totalItems: 0,
       );
     }
-    final hasNext = items.isNotEmpty && _hasNextListPage(html, page);
+    final hasNext = items.isNotEmpty && (officialSubscription ? _hasNextSubscriptionPage(html, page) : _hasNextListPage(html, page));
     final totalItems = _parseTotalItems(html) ?? 0;
     return (
       items: items,
@@ -2300,6 +2404,21 @@ class PornHubSource implements VideoSource {
     ).hasMatch(html);
   }
 
+  static bool _hasNextSubscriptionPage(String html, int page) {
+    final hrefs = RegExp(r'''href\s*=\s*["']([^"']+)["']''', caseSensitive: false);
+    for (final match in hrefs.allMatches(html)) {
+      final href = match.group(1)!.replaceAll('&amp;', '&');
+      final uri = Uri.tryParse(href);
+      if (uri == null) continue;
+      final resolved = Uri.parse('$baseUrl/subscriptions').resolveUri(uri);
+      if (isAllowedPageUrl(resolved.toString()) &&
+          (resolved.path == '/subscriptions' || resolved.path == '/subscriptions/') &&
+          resolved.queryParameters['page'] == '${page + 1}') {
+        return true;
+      }
+    }
+    return false;
+  }
   static bool _isUnavailableListPage(String html) {
     final lower = html.toLowerCase();
     if (lower.contains('just a moment') ||
@@ -2352,10 +2471,11 @@ class PornHubSource implements VideoSource {
     final url = uri
         .replace(queryParameters: query.isEmpty ? null : query)
         .toString();
-    if (!_isAllowedPageUrl(url)) throw const PornHubRequestException();
-    final html = await _getHtml(url);
+    if (!isAllowedPageUrl(url)) throw const PornHubRequestException();
+    final response = await _getHtmlResult(url);
+    final html = response.html;
     if (html == null || _isUnavailableListPage(html)) {
-      throw const PornHubRequestException();
+      throw PornHubRequestException(response.accessError ?? requestFailureMessage);
     }
     return Isolate.run(() {
       final doc = html_parser.parse(html);
@@ -2489,7 +2609,10 @@ class PornHubSource implements VideoSource {
     int page = 1,
     String path = '/playlists?o=mr',
   }) async {
-    final html = await _getHtml(_pageUrl(path, page));
+    final html = await _getHtml(
+      _pageUrl(path, page),
+      anonymous: !Uri.parse(path).path.startsWith('/users/'),
+    );
     if (html == null || _isUnavailableListPage(html)) {
       throw const PornHubRequestException();
     }
@@ -2538,26 +2661,42 @@ class PornHubSource implements VideoSource {
   Future<PornHubPlaylistDetails> fetchPlaylistDetails(
     String id, {
     bool forceRefresh = false,
+  }) => _fetchPlaylistDetails(id, forceRefresh: forceRefresh);
+
+  Future<PornHubPlaylistDetails> fetchPersonalPlaylistDetails(
+    String id, {
+    bool forceRefresh = false,
+  }) => _fetchPlaylistDetails(
+    id,
+    forceRefresh: forceRefresh,
+    authenticated: true,
+  );
+
+  Future<PornHubPlaylistDetails> _fetchPlaylistDetails(
+    String id, {
+    bool forceRefresh = false,
+    bool authenticated = false,
   }) async {
     _ensureAccountSession();
     if (!RegExp(r'^\d+$').hasMatch(id)) throw const PornHubRequestException();
-    if (!forceRefresh && _playlistDetails.containsKey(id)) {
-      return _playlistDetails[id]!;
+    final cacheKey = authenticated ? 'account:$id' : 'guest:$id';
+    if (!forceRefresh && _playlistDetails.containsKey(cacheKey)) {
+      return _playlistDetails[cacheKey]!;
     }
-    final inFlightKey = forceRefresh ? '$id:force' : id;
+    final inFlightKey = forceRefresh ? '$cacheKey:force' : cacheKey;
     final pending = _playlistInFlight[inFlightKey];
     if (pending != null) return pending;
 
     final epoch = _accountEpoch;
     final task = () async {
-      final html = await _getHtml('$baseUrl/playlist/$id');
+      final html = await _getHtml('$baseUrl/playlist/$id', anonymous: !authenticated);
       if (html == null || _isUnavailableListPage(html)) {
         throw const PornHubRequestException();
       }
       final detail = await _runParsePlaylistDetailsHtml(id, html);
       if (epoch == _accountEpoch) {
-        _playlistDetails[id] = detail;
-        if (forceRefresh) _playlistPageCounts.remove(id);
+        _playlistDetails[cacheKey] = detail;
+        if (forceRefresh) _playlistPageCounts.remove(cacheKey);
         if (_playlistDetails.length > 64) {
           _playlistDetails.remove(_playlistDetails.keys.first);
         }
@@ -2647,22 +2786,39 @@ class PornHubSource implements VideoSource {
   Future<VideoPage> fetchPlaylistVideos(
     String playlistId, {
     int page = 1,
+  }) => _fetchPlaylistVideos(playlistId, page: page);
+
+  Future<VideoPage> fetchPersonalPlaylistVideos(
+    String playlistId, {
+    int page = 1,
+  }) => _fetchPlaylistVideos(playlistId, page: page, authenticated: true);
+
+  Future<VideoPage> _fetchPlaylistVideos(
+    String playlistId, {
+    int page = 1,
+    bool authenticated = false,
   }) async {
     _ensureAccountSession();
     final account = _currentAccountStamp;
-    final detail = await fetchPlaylistDetails(playlistId);
+    final detail = await _fetchPlaylistDetails(
+      playlistId,
+      authenticated: authenticated,
+    );
     List<VideoItem> videos = detail.videos;
     if (page > 1) {
       if (detail.chunkUrl.isEmpty) return const VideoPage.empty();
-      final html = await _getHtml(
+      final response = await _getHtmlResult(
         _pageUrl(detail.chunkUrl, page),
+        anonymous: !authenticated,
         allowEmpty: true,
       );
-      if (html == null) return _failedPage(page);
+      final html = response.html;
+      if (html == null) return _failedPage(page, response.accessError);
       videos = await Isolate.run(() => _parseCardsSliced(html));
     }
     if (account != _currentAccountStamp) throw const PornHubRequestException();
-    final counts = _playlistPageCounts.putIfAbsent(playlistId, () => {});
+    final cacheKey = authenticated ? 'account:$playlistId' : 'guest:$playlistId';
+    final counts = _playlistPageCounts.putIfAbsent(cacheKey, () => {});
     counts[page] = videos.length;
     final loaded = counts.entries
         .where((e) => e.key <= page)
@@ -2686,14 +2842,14 @@ class PornHubSource implements VideoSource {
       return (ok: false, message: '请先登录 PornHub');
     }
     final account = _currentAccountStamp;
-    final detail = await fetchPlaylistDetails(id, forceRefresh: true);
+    final detail = await fetchPersonalPlaylistDetails(id, forceRefresh: true);
     if (account != _currentAccountStamp) {
       return (ok: false, message: '账号已切换，请重试');
     }
     final raw = remove ? detail.removeUrl : detail.addUrl;
     final uri = Uri.parse(baseUrl).resolve(raw);
     if (raw.isEmpty ||
-        !_isAllowedPageUrl(uri.toString()) ||
+        !isAllowedPageUrl(uri.toString()) ||
         !uri.path.startsWith('/api/v1/playlist/')) {
       return (ok: false, message: '无法取得片单收藏接口');
     }
@@ -2717,7 +2873,10 @@ class PornHubSource implements VideoSource {
               data['success'] == 1 ||
               data['success'] == '1' ||
               data['status'] == 'success');
-      if (ok) _playlistDetails.remove(id);
+      if (ok) {
+        _playlistDetails.remove('account:$id');
+        _playlistDetails.remove('guest:$id');
+      }
       return (
         ok: ok,
         message: ok
@@ -2776,7 +2935,15 @@ class PornHubSource implements VideoSource {
     return future;
   }
 
-  Future<PornHubDetailExtra> _fetchDetailExtraInternal(String videoId) async {
+  String get accountStamp => _currentAccountStamp;
+
+  Future<PornHubDetailExtra> fetchAccountDetailExtra(String videoId) =>
+      _fetchDetailExtraInternal(videoId, authenticated: true);
+
+  Future<PornHubDetailExtra> _fetchDetailExtraInternal(
+    String videoId, {
+    bool authenticated = false,
+  }) async {
     final epoch = _accountEpoch;
     final account = _currentAccountStamp;
     videoId = _normalizeKey(videoId);
@@ -2784,22 +2951,24 @@ class PornHubSource implements VideoSource {
     final rawId = isClip ? videoId.substring(_clipIdPrefix.length) : videoId;
     final parsed = Uri.tryParse(rawId);
     final url = parsed != null && parsed.hasAuthority
-        ? (_isAllowedPageUrl(rawId) ? rawId : null)
+        ? (isAllowedPageUrl(rawId) ? rawId : null)
         : '$baseUrl/${isClip ? 'view_clip.php' : 'view_video.php'}'
               '?viewkey=${Uri.encodeQueryComponent(rawId)}';
     if (url == null) return const PornHubDetailExtra();
 
     // 桌面 UA（playback 保持 false）：四个 Tab、分类 / 标签、明星都是桌面版结构。
-    final html = await _getHtml(url);
+    final response = await _getHtmlResult(url, anonymous: !authenticated);
+    final html = response.html;
     if (html == null || _isUnavailableListPage(html)) {
-      throw const PornHubRequestException();
+      throw PornHubRequestException(response.accessError ?? requestFailureMessage);
     }
 
     final extra = await Isolate.run(() => _parseDetailExtra(html));
     if (epoch != _accountEpoch || account != _currentAccountStamp) {
       throw const PornHubRequestException();
     }
-    if (!extra.isEmpty || extra.token.isNotEmpty || extra.videoId.isNotEmpty) {
+    if (!authenticated &&
+        (!extra.isEmpty || extra.token.isNotEmpty || extra.videoId.isNotEmpty)) {
       _extraCache[_normalizeKey(videoId)] = extra;
     }
     return extra;
@@ -2822,9 +2991,9 @@ class PornHubSource implements VideoSource {
       videoId: _extractNumericVideoId(normalized),
       favouriteUrl: _extractFavouriteUrl(normalized),
       creatorPath: _extractUploaderPath(html),
-      subscribeUrl: button?.attributes['data-subscribe-url'] ?? '',
-      unsubscribeUrl: button?.attributes['data-unsubscribe-url'] ?? '',
-      isSubscribed: button?.attributes['data-subscribed'] == '1',
+      subscribeUrl: _resolveSubUrl(button, remove: false),
+      unsubscribeUrl: _resolveSubUrl(button, remove: true),
+      isSubscribed: _isButtonSubscribed(button),
       isFavourite: RegExp(r'"isFavourite"\s*:\s*1').hasMatch(normalized),
     );
   }
@@ -3013,24 +3182,57 @@ class PornHubSource implements VideoSource {
 
   static dom.Element? _subscriptionButton(String html) {
     final match = RegExp(
-      r'''<(?:button|a)\b[^>]*data-subscribe-url\s*=\s*["'][^"']+["'][^>]*>''',
+      r'''<(?:button|a)\b[^>]*data-(?:subscribe|unsubscribe)-url\s*=\s*["'][^"']+["'][^>]*>''',
       caseSensitive: false,
     ).firstMatch(html);
     return match == null
         ? null
         : html_parser
               .parseFragment('${match.group(0)}</button>')
-              .querySelector('[data-subscribe-url]');
+              .querySelector('[data-subscribe-url], [data-unsubscribe-url]');
   }
 
-  Future<PornHubCreatorProfile> fetchCreatorProfile(String path) async {
+  static String _resolveSubUrl(dom.Element? button, {required bool remove}) {
+    if (button == null) return '';
+    final direct = (button.attributes[remove ? 'data-unsubscribe-url' : 'data-subscribe-url'] ?? '').trim();
+    if (direct.isNotEmpty) return direct;
+    final other = (button.attributes[remove ? 'data-subscribe-url' : 'data-unsubscribe-url'] ?? '').trim();
+    if (other.isEmpty) return '';
+    if (remove && other.contains('subscribe_add_json')) {
+      return other.replaceFirst('subscribe_add_json', 'subscribe_remove_json');
+    }
+    if (!remove && other.contains('subscribe_remove_json')) {
+      return other.replaceFirst('subscribe_remove_json', 'subscribe_add_json');
+    }
+    return '';
+  }
+
+  static bool _isButtonSubscribed(dom.Element? button) {
+    if (button == null) return false;
+    if (button.attributes['data-subscribed'] == '1') return true;
+    if (button.classes.contains('subscribed')) return true;
+    final sub = (button.attributes['data-subscribe-url'] ?? '').trim();
+    final unsub = (button.attributes['data-unsubscribe-url'] ?? '').trim();
+    return sub.isEmpty && unsub.isNotEmpty;
+  }
+
+  Future<PornHubCreatorProfile> fetchCreatorProfile(String path) =>
+      _fetchCreatorProfile(path);
+
+  Future<PornHubCreatorProfile> fetchAccountCreatorProfile(String path) =>
+      _fetchCreatorProfile(path, authenticated: true);
+
+  Future<PornHubCreatorProfile> _fetchCreatorProfile(
+    String path, {
+    bool authenticated = false,
+  }) async {
     final uri = Uri.tryParse(path);
     if (uri == null ||
         !RegExp(r'^/(model|pornstar|users|channels)/').hasMatch(uri.path)) {
       throw const PornHubRequestException();
     }
     final profilePath = uri.path.split('/videos').first.split('/clips').first;
-    final html = await _getHtml('$baseUrl$profilePath');
+    final html = await _getHtml('$baseUrl$profilePath', anonymous: !authenticated);
     if (html == null || _isUnavailableListPage(html)) {
       throw const PornHubRequestException();
     }
@@ -3046,9 +3248,9 @@ class PornHubSource implements VideoSource {
         name: doc.querySelector('h1, .profileUserName')?.text.trim() ?? '',
         avatarUrl: image?.attributes['data-src'] ?? image?.attributes['src'],
         videoCount: int.tryParse(count?.group(1)?.replaceAll(',', '') ?? ''),
-        subscribeUrl: button?.attributes['data-subscribe-url'] ?? '',
-        unsubscribeUrl: button?.attributes['data-unsubscribe-url'] ?? '',
-        isSubscribed: button?.attributes['data-subscribed'] == '1',
+        subscribeUrl: _resolveSubUrl(button, remove: false),
+        unsubscribeUrl: _resolveSubUrl(button, remove: true),
+        isSubscribed: _isButtonSubscribed(button),
       );
     });
   }
@@ -3063,35 +3265,72 @@ class PornHubSource implements VideoSource {
     String actionUrl,
   ) async {
     if (!isLoggedIn) return (ok: false, message: '请先登录 PornHub');
-    final uri = Uri.parse(baseUrl).resolve(actionUrl);
-    if (!_isAllowedPageUrl(uri.toString()) ||
-        !RegExp(r'^/(user|channel)/subscribe_(add|remove)_json$')
-            .hasMatch(uri.path)) {
+    final trimmed = actionUrl.trim();
+    if (trimmed.isEmpty) {
+      AppLogger.w('PornHub', '订阅/取消订阅地址为空');
       return (ok: false, message: '订阅参数尚未获取，请刷新主页');
     }
+    final uri = Uri.parse(baseUrl).resolve(trimmed);
+    if (!isAllowedPageUrl(uri.toString()) ||
+        !RegExp(r'^/(user|channel|model|pornstar)/subscribe_(add|remove)_json$')
+            .hasMatch(uri.path)) {
+      AppLogger.w('PornHub', '订阅地址被校验拦截: ${uri.path}');
+      return (ok: false, message: '订阅参数尚未获取，请刷新主页');
+    }
+    final isRemove = uri.path.contains('_remove_');
+    final reqHeaders = {
+      ..._buildHeaders(),
+      'X-Requested-With': 'XMLHttpRequest',
+    };
     try {
-      final response = await _mediaDio.get<String>(
+      var response = await _mediaDio.get<String>(
         uri.toString(),
         options: Options(
-          headers: {..._buildHeaders(), 'X-Requested-With': 'XMLHttpRequest'},
+          headers: reqHeaders,
           responseType: ResponseType.plain,
           followRedirects: false,
           validateStatus: (status) => status != null && status < 500,
         ),
       );
-      final decoded = _tryDecodeJsonObject(response.data ?? '');
-      if (response.statusCode != 200 || !_confirmedWriteSuccess(decoded)) {
+      var decoded = _tryDecodeJsonObject(response.data ?? '');
+      var ok = response.statusCode == 200 && _confirmedWriteSuccess(decoded);
+      if (!ok && (response.statusCode == 405 || isRemove)) {
+        final postUri = uri.replace(query: '');
+        response = await _mediaDio.post<String>(
+          postUri.toString(),
+          data: uri.queryParameters,
+          options: Options(
+            headers: reqHeaders,
+            contentType: Headers.formUrlEncodedContentType,
+            responseType: ResponseType.plain,
+            followRedirects: false,
+            validateStatus: (status) => status != null && status < 500,
+          ),
+        );
+        decoded = _tryDecodeJsonObject(response.data ?? '');
+        ok = response.statusCode == 200 && _confirmedWriteSuccess(decoded);
+      }
+      if (!ok) {
+        final rawBody = (response.data ?? '').trim();
+        final snippet = rawBody.length > 160 ? rawBody.substring(0, 160) : rawBody;
+        AppLogger.w(
+          'PornHub',
+          '${isRemove ? '取消订阅' : '订阅'}失败: path=${uri.path} HTTP ${response.statusCode} body=$snippet',
+        );
         return (
           ok: false,
-          message: decoded?['message']?.toString() ?? '订阅失败，请检查登录状态后重试',
+          message: decoded?['message']?.toString() ??
+              (isRemove ? '取消订阅失败，请重试' : '订阅失败，请检查登录状态后重试'),
         );
       }
-      _extraCache.clear();
+      _extraCache.removeWhere((_, v) =>
+          v.subscribeUrl == trimmed || v.unsubscribeUrl == trimmed);
       return (
         ok: true,
-        message: uri.path.contains('_remove_') ? '已取消订阅' : '已订阅',
+        message: isRemove ? '已取消订阅' : '已订阅',
       );
-    } catch (_) {
+    } catch (e) {
+      AppLogger.w('PornHub', '${isRemove ? '取消订阅' : '订阅'}异常: $e');
       return (ok: false, message: '网络异常，请重试');
     }
   }
@@ -3117,7 +3356,7 @@ class PornHubSource implements VideoSource {
         ? '/video/favourite'
         : favouriteUrl.trim();
     final url = path.startsWith('http') ? path : '$baseUrl$path';
-    if (!_isAllowedPageUrl(url)) {
+    if (!isAllowedPageUrl(url)) {
       return (ok: false, active: false, message: '非法的操作地址');
     }
     try {

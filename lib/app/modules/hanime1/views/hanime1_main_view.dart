@@ -2,6 +2,7 @@
 library;
 
 import 'package:flutter/material.dart';
+import '../../../shared/widgets/sliding_sub_viewport.dart';
 import 'package:get/get.dart';
 
 import '../../../routes/app_navigator.dart';
@@ -186,18 +187,19 @@ class _LazyHanime1TabsState extends State<_LazyHanime1Tabs> {
       if (currentIdx >= 0 && currentIdx < _visited.length) {
         _visited[currentIdx] = true;
       }
-      return IndexedStack(
-        index: currentIdx,
-        children: <Widget>[
-          const Hanime1HomeTab(),
-          _visited[1] ? const Hanime1RankingTab() : const SizedBox.shrink(),
-          _visited[2]
-              ? const Hanime1SubscriptionsTab()
-              : const SizedBox.shrink(),
-          _visited[3]
-              ? Hanime1ProfileTab(onSwitchTo91: widget.onSwitchTo91)
-              : const SizedBox.shrink(),
-        ],
+      return NestedSwipePageView(
+        provideScopeToChildren: true,
+        itemCount: 4,
+        currentIndex: currentIdx.clamp(0, 3),
+        onIndexChanged: widget.ctrl.switchTab,
+        itemBuilder: (ctx, idx) => KeepAlivePage(
+          child: switch (idx) {
+            0 => const Hanime1HomeTab(),
+            1 => const Hanime1RankingTab(),
+            2 => const Hanime1SubscriptionsTab(),
+            _ => Hanime1ProfileTab(onSwitchTo91: widget.onSwitchTo91),
+          },
+        ),
       );
     });
   }

@@ -12,6 +12,7 @@ library;
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' as math;
 
 import 'package:dio/dio.dart';
 import 'package:get/get.dart';
@@ -29,6 +30,7 @@ class HlsCacheProxy {
   static final HlsCacheProxy instance = HlsCacheProxy._();
 
   HttpServer? _server;
+  bool _pornhubInterceptorAdded = false;
   int get port => _server?.port ?? 0;
 
   final Dio _dio = Dio(
@@ -74,9 +76,12 @@ class HlsCacheProxy {
   onProgressUpdate;
 
   // 内部下载任务控制
+  static const int _lookaheadSegments = 18;
+  static const int _workerCount = 3;
   CancelToken? _cancelToken;
   final Set<int> _activeDownloadingIndices = <int>{};
   final Map<int, CancelToken> _workerTokens = {};
+  final Map<int, Future<bool>> _inFlightSegmentFutures = <int, Future<bool>>{};
   final Set<int> _foregroundSegments = {};
   int _prioritySegment = 0;
   final Set<int> _completedIndices = <int>{};
@@ -84,6 +89,10 @@ class HlsCacheProxy {
   HlsPlaylist? _currentPlaylist;
   double _currentDurationSeconds = 0.0;
   Uri? _activeBaseUri;
+  bool _playbackPaused = false;
+  bool _appBackgrounded = false;
+  Completer<void>? _wakeSignal;
+  DateTime? _lastProgressNotifiedAt;
 
   static final RegExp _newlineRe = RegExp(r'\r?\n');
 
@@ -93,6 +102,22 @@ class HlsCacheProxy {
 
   /// 初始化本地代理服务器
   Future<void> init() async {
+    if (!_pornhubInterceptorAdded) {
+      _pornhubInterceptorAdded = true;
+      _dio.interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (options, handler) {
+            final host = options.uri.host.toLowerCase();
+            if (host.contains('phncdn') || host.contains('pornhub')) {
+              options.headers['Referer'] = 'https://cn.pornhub.com/';
+              options.headers['Accept-Language'] = 'zh-CN,zh;q=0.9,en;q=0.8';
+              options.headers['Cookie'] ??= 'age_verified=1; platform=pc';
+            }
+            handler.next(options);
+          },
+        ),
+      );
+    }
     if (_server != null) return;
 
     try {
@@ -174,16 +199,168 @@ class HlsCacheProxy {
     return videoCacheKey(id);
   }
 
+  void setPlaybackPaused(bool paused) {
+    if (_playbackPaused == paused) return;
+    _playbackPaused = paused;
+    if (!paused && !_appBackgrounded) {
+      _wakeWorkers();
+    }
+  }
+
+  void setAppBackgrounded(bool backgrounded) {
+    if (_appBackgrounded == backgrounded) return;
+    _appBackgrounded = backgrounded;
+    if (backgrounded) {
+      for (final token in _workerTokens.values.toList()) {
+        if (!token.isCancelled) token.cancel('app backgrounded');
+      }
+    } else if (!_playbackPaused) {
+      _wakeWorkers();
+    }
+  }
+
+  void _wakeWorkers() {
+    final wake = _wakeSignal;
+    if (wake != null && !wake.isCompleted) {
+      _wakeSignal = null;
+      wake.complete();
+    }
+  }
+
+  Future<void> _waitForWake(CancelToken token) async {
+    if (token.isCancelled) return;
+    final wake = _wakeSignal ??= Completer<void>();
+    await Future.any<void>(<Future<void>>[
+      wake.future,
+      token.whenCancel.then((_) {}),
+    ]);
+  }
+
+  /// 拖动/点击进度条时立即抢占：更新优先级窗口，取消窗口外旧分片，唤醒休眠 worker。
+  void prioritizeSeek(String videoId, Duration target, Duration totalDuration) {
+    final safeId = _safeCacheKey(videoId);
+    if (currentActiveVideoId != safeId && currentActiveVideoId != videoId) {
+      return;
+    }
+    final playlist = _currentPlaylist;
+    if (playlist == null || playlist.segments.isEmpty) return;
+    final totalMs = totalDuration.inMilliseconds;
+    final frac = totalMs > 0
+        ? (target.inMilliseconds / totalMs).clamp(0.0, 1.0)
+        : 0.0;
+    final idx = (frac * (playlist.segments.length - 1)).round().clamp(
+      0,
+      playlist.segments.length - 1,
+    );
+    _prioritySegment = idx;
+    _contiguousCount = idx;
+    for (final entry in _workerTokens.entries.toList()) {
+      if (entry.key < idx || entry.key > idx + _lookaheadSegments) {
+        if (!entry.value.isCancelled) {
+          entry.value.cancel('seek prioritized');
+        }
+      }
+    }
+    _wakeWorkers();
+  }
+
+  /// 为列表预加载（极速模式）预取前 N 个分片到同一份磁盘缓存目录。
+  Future<bool> prefetchFirstSegment(
+    VideoItem item,
+    String hlsUrl, {
+    String? referer,
+    int segmentCount = 1,
+    CancelToken? cancelToken,
+  }) async {
+    if (_cacheDir == null) await init();
+    if (_cacheDir == null || hlsUrl.isEmpty) return false;
+    final lower = hlsUrl.toLowerCase();
+    if (lower.contains('.mp4') && !lower.contains('.m3u8')) return false;
+
+    final safeId = _safeCacheKey(item.id);
+    final ref = referer ?? item.detailUrl ?? 'https://91porny.com/';
+    final targetDir = Directory(p.join(_cacheDir!.path, safeId));
+    if (!await targetDir.exists()) {
+      await targetDir.create(recursive: true);
+    }
+    try {
+      final (playlist, _, _) = await _loadPlaylist(
+        url: hlsUrl,
+        initialUri: Uri.parse(hlsUrl),
+        headers: <String, String>{
+          'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'Referer': ref,
+        },
+        sourceM3u8File: File(p.join(targetDir.path, 'source.m3u8')),
+        mediaUrlFile: File(p.join(targetDir.path, 'media_url.txt')),
+        sourceUrlFile: File(p.join(targetDir.path, 'source_url.txt')),
+      );
+      if (cancelToken?.isCancelled == true || playlist.segments.isEmpty) {
+        return false;
+      }
+      if (playlist.initSegment != null) {
+        final initFile = File(p.join(targetDir.path, 'init.mp4'));
+        if (!await initFile.exists() || await initFile.length() < 1024) {
+          await _dio.download(
+            playlist.initSegment.toString(),
+            initFile.path,
+            cancelToken: cancelToken,
+            options: Options(headers: {'Referer': ref}),
+          );
+        }
+      }
+      final ext = playlist.outputExtension;
+      final count = math.min(math.max(1, segmentCount), playlist.segments.length);
+      var anyReady = false;
+      for (var i = 0; i < count; i++) {
+        if (cancelToken?.isCancelled == true) break;
+        final finalFile = File(p.join(targetDir.path, 'seg_$i$ext'));
+        if (await finalFile.exists() && await finalFile.length() > 1024) {
+          anyReady = true;
+          continue;
+        }
+        final tempFile = File(
+          p.join(targetDir.path, 'seg_${i}_preload_${identityHashCode(item)}.tmp'),
+        );
+        try {
+          await _dio.download(
+            playlist.segments[i].toString(),
+            tempFile.path,
+            cancelToken: cancelToken,
+            options: Options(headers: {'Referer': ref}),
+          );
+          if (await tempFile.exists() && await tempFile.length() > 1024) {
+            if (!await finalFile.exists() || await finalFile.length() <= 1024) {
+              await tempFile.rename(finalFile.path);
+            }
+            anyReady = true;
+          }
+        } finally {
+          if (await tempFile.exists()) {
+            await tempFile.delete().catchError((_) => tempFile);
+          }
+        }
+      }
+      return anyReady;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// 停止当前视频的全速加速下载管线
   void stopCurrentAcceleration() {
     _cancelToken?.cancel('new video loaded');
-    for (final token in _workerTokens.values) {
+    for (final token in _workerTokens.values.toList()) {
       token.cancel('new video loaded');
     }
     _workerTokens.clear();
+    _inFlightSegmentFutures.clear();
     _foregroundSegments.clear();
     _prioritySegment = 0;
     _cancelToken = null;
+    _wakeWorkers();
+    _lastProgressNotifiedAt = null;
     isAccelerating.value = false;
     currentActiveVideoId = null;
     _activeDownloadingIndices.clear();
@@ -548,8 +725,8 @@ class HlsCacheProxy {
     // 4 个并发 Worker 协程循环消费。
     // 刻意不用更高并发：留出带宽给解码器请求与页面导航，移动网络下
     // 提高并发反而会因带宽竞争拖慢起播。历史注释写「6」与实现不符，已更正。
-    const int workerCount = 4;
-    for (int w = 0; w < workerCount; w++) {
+    // 6 线程并发切片冲刺，突破海外 CDN 单连接限速。
+    for (int w = 0; w < _workerCount; w++) {
       unawaited(_workerLoop(videoId, playlist, targetDir, referer, token));
     }
   }
@@ -591,11 +768,20 @@ class HlsCacheProxy {
     final ext = playlist.outputExtension;
 
     while (!token.isCancelled && currentActiveVideoId == videoId) {
-      int? nextIdx;
+      if (_playbackPaused || _appBackgrounded) {
+        await _waitForWake(token);
+        continue;
+      }
 
-      // 寻找下一个未完成且未在下载中的切片索引
-      for (int step = 0; step < playlist.segments.length; step++) {
-        final i = (_prioritySegment + step) % playlist.segments.length;
+      int? nextIdx;
+      final windowStart = _prioritySegment.clamp(0, playlist.segments.length - 1);
+      final windowEnd = math.min(
+        playlist.segments.length - 1,
+        windowStart + _lookaheadSegments,
+      );
+
+      // 仅在滑动前瞻窗口内寻找未完成分片，避免无节制整片拉流烧电。
+      for (int i = windowStart; i <= windowEnd; i++) {
         if (!_completedIndices.contains(i) &&
             !_activeDownloadingIndices.contains(i) &&
             !_foregroundSegments.contains(i)) {
@@ -606,24 +792,25 @@ class HlsCacheProxy {
       }
 
       if (nextIdx == null) {
-        // 所有切片均已完成或已被接管下载
         if (_completedIndices.length >= playlist.segments.length) {
           isAccelerating.value = false;
           speedStr.value = '全片极速缓存已完成';
+          _notifyProgress(videoId, force: true);
           AppLogger.i(
             'HlsProxy',
             '🎉 [全片极速缓存已 100% 完成] 视频 $videoId 全部 ${playlist.segments.length} 切片已安全驻留本地磁盘！',
           );
+          break;
         }
-        break;
+        // 前瞻窗口已缓存完毕：休眠等待播放推进或用户拖动 Seek 唤醒，不退出 worker。
+        await _waitForWake(token);
+        continue;
       }
 
       final segIndex = nextIdx;
       final segUri = playlist.segments[segIndex];
       final finalFile = File(p.join(targetDir.path, 'seg_$segIndex$ext'));
       final downloadToken = CancelToken();
-      // A cancelled worker can still be unwinding while a replacement worker
-      // starts for the same segment. Give each attempt its own temp file.
       final tempFile = File(
         p.join(
           targetDir.path,
@@ -631,7 +818,10 @@ class HlsCacheProxy {
         ),
       );
       _workerTokens[segIndex] = downloadToken;
+      final segCompleter = Completer<bool>();
+      _inFlightSegmentFutures[segIndex] = segCompleter.future;
 
+      var segOk = false;
       try {
         if (!await finalFile.exists() || await finalFile.length() < 1024) {
           await _dio.download(
@@ -666,6 +856,7 @@ class HlsCacheProxy {
         if (!await finalFile.exists() || await finalFile.length() <= 1024) {
           throw StateError('segment $segIndex was not written completely');
         }
+        segOk = true;
         if (token.isCancelled || currentActiveVideoId != videoId) break;
         _completedIndices.add(segIndex);
         cachedSegments.value = _completedIndices.length;
@@ -673,15 +864,15 @@ class HlsCacheProxy {
       } catch (e) {
         if (token.isCancelled) break;
         if (downloadToken.isCancelled) continue;
-        // 若单分片网络波动失败，重试
         await Future<void>.delayed(const Duration(milliseconds: 300));
       } finally {
+        if (!segCompleter.isCompleted) segCompleter.complete(segOk);
+        if (identical(_inFlightSegmentFutures[segIndex], segCompleter.future)) {
+          _inFlightSegmentFutures.remove(segIndex);
+        }
         try {
           if (await tempFile.exists()) await tempFile.delete();
-        } catch (_) {
-          // Partial download cleanup is best-effort; a later cache scan ignores
-          // temporary files and retries this segment.
-        }
+        } catch (_) {}
         if (identical(_workerTokens[segIndex], downloadToken)) {
           _workerTokens.remove(segIndex);
           _activeDownloadingIndices.remove(segIndex);
@@ -690,15 +881,27 @@ class HlsCacheProxy {
     }
   }
 
-  void _notifyProgress(String videoId) {
+  void _notifyProgress(String videoId, {bool force = false}) {
     final total = totalSegments.value;
     if (total <= 0) return;
+    final now = DateTime.now();
+    if (!force &&
+        _lastProgressNotifiedAt != null &&
+        now.difference(_lastProgressNotifiedAt!) <
+            const Duration(milliseconds: 250)) {
+      return;
+    }
+    _lastProgressNotifiedAt = now;
     final count = _completedIndices.length;
     final frac = (count / total).clamp(0.0, 1.0);
     accelerationProgress.value = frac;
 
     final durMs = (_currentDurationSeconds * 1000).toInt();
-    while (_completedIndices.contains(_contiguousCount)) {
+    if (_contiguousCount < _prioritySegment) {
+      _contiguousCount = _prioritySegment;
+    }
+    while (_contiguousCount < total &&
+        _completedIndices.contains(_contiguousCount)) {
       _contiguousCount++;
     }
     final bufferedMs = (_contiguousCount / total * durMs).toInt();
@@ -719,20 +922,33 @@ class HlsCacheProxy {
       return;
     }
     final generation = _cancelToken;
+    Future<bool>? inFlightWorker;
     if (id == currentActiveVideoId) {
       _prioritySegment = idx;
-      // A seek changes which bytes matter. Cancel obsolete background work,
-      // including a duplicate download of the foreground segment itself.
-      for (final entry in _workerTokens.entries) {
-        if (entry.key == idx || entry.key < idx || entry.key > idx + 6) {
-          entry.value.cancel('foreground playback moved');
+      if (_contiguousCount < idx) _contiguousCount = idx;
+      inFlightWorker = _inFlightSegmentFutures[idx];
+      // A seek changes which bytes matter. Cancel obsolete background work
+      // outside the new lookahead window, while preserving an in-flight target.
+      for (final entry in _workerTokens.entries.toList()) {
+        if (entry.key < idx || entry.key > idx + _lookaheadSegments) {
+          if (!entry.value.isCancelled) {
+            entry.value.cancel('foreground playback moved');
+          }
         }
       }
+      _wakeWorkers();
     }
 
     final targetDir = Directory(p.join(_cacheDir!.path, id));
     final ext = _currentPlaylist?.outputExtension ?? '.ts';
     final segFile = File(p.join(targetDir.path, 'seg_$idx$ext'));
+
+    if (inFlightWorker != null &&
+        (!await segFile.exists() || await segFile.length() <= 1024)) {
+      try {
+        await inFlightWorker;
+      } catch (_) {}
+    }
 
     // 1. 本地磁盘已命中（全速预载已就绪或 Feed 预载命中且大于 1024 字节）：0ms 极速直出
     if (await segFile.exists() && await segFile.length() > 1024) {

@@ -6,6 +6,8 @@
 library;
 
 import 'package:cached_network_image/cached_network_image.dart';
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../widgets/adaptive_card_grid.dart';
@@ -205,9 +207,11 @@ class _PlayerViewState extends State<PlayerView> {
                 final size = vp.value.size;
                 final w = size.width > 0 ? size.width : 16.0;
                 final h = size.height > 0 ? size.height : 9.0;
-                final player = VideoPlayer(
-                  vp,
-                  key: ValueKey('vp_${vp.hashCode}_${vp.dataSource}'),
+                final player = RepaintBoundary(
+                  child: VideoPlayer(
+                    vp,
+                    key: ValueKey('vp_${vp.hashCode}_${vp.dataSource}'),
+                  ),
                 );
 
                 return Container(
@@ -233,14 +237,7 @@ class _PlayerViewState extends State<PlayerView> {
 
             // 1.1 封面占位无缝过渡层：在视频第一帧出画前始终显示高清封面，杜绝黑屏死角感知与异常灰屏
             Obx(() {
-              final isInitialized = controller.isInitialized.value;
-              final vp = controller.videoPlayerController;
-              final hasFrame =
-                  vp != null &&
-                  isInitialized &&
-                  vp.value.isInitialized &&
-                  vp.value.size.width > 0 &&
-                  controller.position.value > Duration.zero;
+              final hasFrame = controller.hasFirstFrame.value;
               final coverUrl = controller.video.value?.thumbnailUrl;
               return IgnorePointer(
                 child: AnimatedOpacity(
@@ -248,18 +245,10 @@ class _PlayerViewState extends State<PlayerView> {
                   duration: const Duration(milliseconds: 180),
                   curve: Curves.easeOut,
                   child: coverUrl != null && coverUrl.isNotEmpty
-                      ? CachedNetworkImage(
-                          imageUrl: coverUrl,
-                          fit: controller.videoFit.value,
-                          memCacheWidth: 600,
-                          httpHeaders: const {
+                      ? CachedNetworkImage(key: ValueKey(coverUrl), imageUrl: coverUrl, fit: controller.videoFit.value, memCacheWidth: 600, httpHeaders: const {
                             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                             'Referer': 'https://91porny.com/',
-                          },
-                          placeholder: (_, _) => Container(color: Colors.black),
-                          errorWidget: (_, _, _) =>
-                              Container(color: Colors.black),
-                        )
+                          }, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black))
                       : Container(color: Colors.black),
                 ),
               );
@@ -268,14 +257,7 @@ class _PlayerViewState extends State<PlayerView> {
             // Keep the existing 91 loading feedback. Hanime1 displays its cover
             // while the stream resolves, without a blocking spinner overlay.
             Obx(() {
-              final isInitialized = controller.isInitialized.value;
-              final vp = controller.videoPlayerController;
-              final hasFrame =
-                  vp != null &&
-                  isInitialized &&
-                  vp.value.isInitialized &&
-                  vp.value.size.width > 0 &&
-                  controller.position.value > Duration.zero;
+              final hasFrame = controller.hasFirstFrame.value;
               if (_isHanime1Video(controller.video.value) ||
                   hasFrame ||
                   controller.error.value != null ||
@@ -413,11 +395,18 @@ class _PlayerViewState extends State<PlayerView> {
                 child: IgnorePointer(
                   ignoring: !visible,
                   child: Stack(
-                    children: [_buildTopBar(context), _buildBottomBar(context)],
+                    children: [
+                      _buildTopBar(context),
+                      _buildBottomBar(context),
+                      _buildPlaylistButton(context),
+                    ],
                   ),
                 ),
               );
             }),
+
+            // 7.5 右侧滑出式「播放列表」抽屉（对齐参考截图）
+            _buildPlaylistDrawer(context, boxWidth),
 
             // Error actions take precedence over overlapping control decorations.
             Obx(() {
@@ -498,7 +487,7 @@ class _PlayerViewState extends State<PlayerView> {
           maintainState: true,
           child: Container(
             height: 56,
-            padding: const EdgeInsets.symmetric(horizontal: 8),
+            padding: EdgeInsets.symmetric(horizontal: controller.isFullscreen.value ? (MediaQuery.sizeOf(context).width * 0.075).clamp(28.0, 68.0) : 8),
             decoration: const BoxDecoration(
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
@@ -568,89 +557,511 @@ class _PlayerViewState extends State<PlayerView> {
     );
   }
 
+
+  Widget _buildPlaylistButton(BuildContext context) {
+    return Obx(() {
+      final cur = controller.video.value;
+      if (cur == null ||
+          controller.controlsLocked.value ||
+          controller.showPlaylistDrawer.value) {
+        return const SizedBox.shrink();
+      }
+      final pct = controller.nextPreloadProgress.value.clamp(0.0, 1.0);
+      final pctText = '${(pct * 100).round()}%';
+      final rightInset = controller.isFullscreen.value
+          ? (MediaQuery.sizeOf(context).width * 0.075).clamp(32.0, 72.0)
+          : 14.0;
+
+      return Positioned(
+        right: rightInset,
+        top: 0,
+        bottom: 0,
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Material(
+                color: Colors.black54,
+                shape: const CircleBorder(),
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: controller.openPlaylistDrawer,
+                  child: const Padding(
+                    padding: EdgeInsets.all(10),
+                    child: Icon(
+                      Icons.playlist_play_rounded,
+                      color: AppTheme.playerAccent,
+                      size: 24,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              SizedBox(
+                width: 38,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(2),
+                  child: LinearProgressIndicator(
+                    value: pct,
+                    minHeight: 3.5,
+                    color: AppTheme.playerAccent,
+                    backgroundColor: Colors.white24,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                pctText,
+                style: const TextStyle(
+                  color: Colors.white70,
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w500,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    });
+  }
+
+  Widget _buildPlaylistDrawer(BuildContext context, double boxWidth) {
+    double dragDx = 0;
+    return Obx(() {
+      final open = controller.showPlaylistDrawer.value;
+      final chunks = controller.authorPlaylistChunks;
+      final oldestFirst = controller.playlistSortOldestFirst.value;
+      final fallbackItems = controller.drawerPlaylistItems;
+      final activeId = controller.video.value?.id;
+      final drawerWidth = (boxWidth * 0.36).clamp(240.0, 380.0);
+      final totalPages = controller.authorPlaylistTotalPages.value;
+      final hasMore = controller.authorPlaylistHasMore.value;
+      final isLoading = controller.authorPlaylistLoading.value;
+
+      // 展平为「视频行 + 每页末尾的内联分页分割条」混合列表
+      final rows = <({VideoItem? video, int? dividerPage})>[];
+      if (!oldestFirst && chunks.isNotEmpty) {
+        for (final c in chunks) {
+          for (final v in c.videos) {
+            rows.add((video: v, dividerPage: null));
+          }
+          rows.add((video: null, dividerPage: c.page));
+        }
+      } else {
+        for (final v in fallbackItems) {
+          rows.add((video: v, dividerPage: null));
+        }
+      }
+
+      return Positioned.fill(
+        child: IgnorePointer(
+          ignoring: !open,
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: AnimatedOpacity(
+              opacity: open ? 1.0 : 0.0,
+              duration: const Duration(milliseconds: 200),
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: controller.closePlaylistDrawer,
+                child: const ColoredBox(color: Color(0x44000000)),
+              ),
+              ),
+            ),
+            AnimatedPositioned(
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOutCubic,
+              top: 0,
+              bottom: 0,
+              right: open ? 0 : -drawerWidth - 12,
+              width: drawerWidth,
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onHorizontalDragStart: (_) => dragDx = 0,
+                onHorizontalDragUpdate: (d) {
+                  dragDx += d.delta.dx;
+                },
+                onHorizontalDragEnd: (d) {
+                  final vx = d.primaryVelocity ?? 0;
+                  if (vx > 220 || dragDx > 56) {
+                    controller.closePlaylistDrawer();
+                  }
+                  dragDx = 0;
+                },
+                child: Container(
+                  color: const Color(0xD9000000),
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                  child: SafeArea(
+                    left: false,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  '播放列表 (${fallbackItems.length})',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                              GestureDetector(
+                                onTap: () => controller.setPlaylistSortOldestFirst(false),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: !oldestFirst ? AppTheme.playerAccent : Colors.white12,
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text('最晚', style: TextStyle(color: !oldestFirst ? Colors.white : Colors.white60, fontSize: 11, fontWeight: FontWeight.w600)),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              GestureDetector(
+                                onTap: () => controller.setPlaylistSortOldestFirst(true),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: oldestFirst ? AppTheme.playerAccent : Colors.white12,
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text('最早', style: TextStyle(color: oldestFirst ? Colors.white : Colors.white60, fontSize: 11, fontWeight: FontWeight.w600)),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (isLoading && rows.isEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
+                            child: LinearProgressIndicator(minHeight: 2, color: context.cAccent, backgroundColor: Colors.white12),
+                          ),
+                        Expanded(
+                          child: NotificationListener<ScrollNotification>(
+                            onNotification: (n) {
+                              if (n.metrics.extentAfter < 180 &&
+                                  hasMore &&
+                                  !isLoading) {
+                                unawaited(
+                                  controller.loadAuthorPlaylist(
+                                    page: controller.authorPlaylistPage.value + 1,
+                                    append: true,
+                                  ),
+                                );
+                              }
+                              return false;
+                            },
+                            child: ListView.separated(
+                              controller: controller.playlistDrawerScrollController,
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              itemCount: rows.length,
+                              separatorBuilder: (_, _) => const SizedBox(height: 10),
+                              itemBuilder: (_, index) {
+                                final row = rows[index];
+                                if (row.dividerPage != null) {
+                                  final pg = row.dividerPage!;
+                                  final loadedPages = chunks.map((e) => e.page).toSet();
+                                  final canPrev = pg > 1 && !loadedPages.contains(pg - 1) && !isLoading;
+                                  final canNext = (hasMore || pg < totalPages) && !loadedPages.contains(pg + 1) && !isLoading;
+                                  return Padding(
+                                    padding: const EdgeInsets.symmetric(vertical: 4),
+                                    child: Row(
+                                      mainAxisAlignment: MainAxisAlignment.center,
+                                      children: [
+                                        Expanded(child: Container(height: 0.6, color: Colors.white24)),
+                                        const SizedBox(width: 8),
+                                        InkWell(
+                                          borderRadius: BorderRadius.circular(12),
+                                          onTap: canPrev
+                                              ? () => unawaited(controller.loadAuthorPlaylist(page: pg - 1, append: true))
+                                              : null,
+                                          child: Padding(
+                                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                                            child: Text(
+                                              '上一页',
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                color: canPrev ? context.cAccent : Colors.white30,
+                                                fontWeight: FontWeight.w500,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        Padding(
+                                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                                          child: Text(
+                                            '第$pg页',
+                                            style: const TextStyle(
+                                              fontSize: 11.5,
+                                              color: Colors.white70,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ),
+                                        InkWell(
+                                          borderRadius: BorderRadius.circular(12),
+                                          onTap: canNext
+                                              ? () => unawaited(controller.loadAuthorPlaylist(page: pg + 1, append: true))
+                                              : null,
+                                          child: Padding(
+                                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                                            child: Text(
+                                              '下一页',
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                color: canNext ? context.cAccent : Colors.white30,
+                                                fontWeight: FontWeight.w500,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(child: Container(height: 0.6, color: Colors.white24)),
+                                      ],
+                                    ),
+                                  );
+                                }
+                                final item = row.video!;
+                                final isCurrent = item.id == activeId;
+                                final thumb = item.thumbnailUrl ?? '';
+                                return InkWell(
+                                  borderRadius: BorderRadius.circular(8),
+                                  onTap: () {
+                                    controller.closePlaylistDrawer();
+                                    if (!isCurrent) {
+                                      unawaited(controller.switchVideo(item));
+                                    }
+                                  },
+                                  child: Row(
+                                    crossAxisAlignment: CrossAxisAlignment.center,
+                                    children: [
+                                      ClipRRect(
+                                        borderRadius: BorderRadius.circular(6),
+                                        child: SizedBox(
+                                          width: 104,
+                                          height: 58,
+                                          child: Stack(
+                                            fit: StackFit.expand,
+                                            children: [
+                                              if (thumb.isNotEmpty)
+                                                CachedNetworkImage(
+                                                  key: ValueKey(thumb),
+                                                  imageUrl: thumb,
+                                                  memCacheWidth: 240,
+                                                  fit: BoxFit.cover,
+                                                  fadeInDuration: const Duration(milliseconds: 280),
+                                                  fadeInCurve: Curves.easeOut,
+                                                  fadeOutDuration: Duration.zero,
+                                                  placeholder: (_, _) => const ColoredBox(color: Colors.black),
+                                                  errorWidget: (_, _, _) => const ColoredBox(color: Colors.black),
+                                                )
+                                              else
+                                                const ColoredBox(color: Colors.black),
+                                              Positioned(
+                                                right: 4,
+                                                bottom: 4,
+                                                child: Container(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                                  decoration: BoxDecoration(
+                                                    color: const Color(0xB3000000),
+                                                    borderRadius: BorderRadius.circular(4),
+                                                  ),
+                                                  child: Row(
+                                                    mainAxisSize: MainAxisSize.min,
+                                                    children: [
+                                                      if (item.durationStr != null && item.durationStr!.isNotEmpty)
+                                                        Text(
+                                                          item.durationStr!,
+                                                          style: const TextStyle(
+                                                            color: Colors.white,
+                                                            fontSize: 10,
+                                                            fontWeight: FontWeight.w500,
+                                                          ),
+                                                        ),
+                                                      if (isCurrent) ...[
+                                                        if (item.durationStr != null && item.durationStr!.isNotEmpty)
+                                                          const SizedBox(width: 4),
+                                                        const Icon(
+                                                          Icons.equalizer_rounded,
+                                                          color: Color(0xFF4DA3FF),
+                                                          size: 12,
+                                                        ),
+                                                      ],
+                                                    ],
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              item.title,
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                color: isCurrent ? context.cAccent : Colors.white,
+                                                fontSize: 12.5,
+                                                fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w400,
+                                                height: 1.3,
+                                              ),
+                                            ),
+                                            if (item.author.isNotEmpty) ...[
+                                              const SizedBox(height: 3),
+                                              Text(
+                                                item.author,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  color: Colors.white54,
+                                                  fontSize: 11,
+                                                ),
+                                              ),
+                                            ],
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        ),
+      );
+    });
+  }
+
   // 底部控制栏（对齐图2：上方贯穿浅蓝进度条，下方左侧大播放键+双行纵向堆叠时间，右侧功能区）
   Widget _buildBottomBar(BuildContext context) {
     return Positioned(
       bottom: 0,
       left: 0,
       right: 0,
-      child: Container(
-        padding: const EdgeInsets.only(bottom: 4),
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.bottomCenter,
-            end: Alignment.topCenter,
-            colors: [Color(0xE6000000), Color(0x99000000), Colors.transparent],
-            stops: [0.0, 0.7, 1.0],
-          ),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // 1. 上层：全宽水平进度条（对齐图2：独立位于按钮上方，浅蓝紫游标与轨道）
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: Obx(() {
-                final hasDuration = controller.duration.value > Duration.zero;
-                final totalDur = hasDuration
-                    ? controller.duration.value
-                    : const Duration(seconds: 1);
-                // 拖动进度条时位置由手指决定，优先读 scrubPosition。
-                final currentPos = controller.isScrubbing.value
-                    ? controller.scrubPosition.value
-                    : controller.isSeeking.value
-                    ? controller.seekPreviewPosition.value
-                    : (hasDuration ? controller.position.value : Duration.zero);
-                final currentBuffered = hasDuration
-                    ? controller.buffered.value
-                    : Duration.zero;
-
-                return FrameScrubBar(
-                  progress: currentPos,
-                  buffered: currentBuffered,
-                  total: totalDur,
-                  // 帧率来自当前选中视频轨；拿不到时气泡只显示时间。
-                  frameRate: controller.scrubFrameRate,
-                  progressBarColor: AppTheme.playerAccent,
-                  baseBarColor: Colors.white24,
-                  bufferedBarColor: AppTheme.playerBuffer,
-                  thumbColor: AppTheme.playerAccent,
-                  thumbGlowColor: AppTheme.playerGlow,
-                  thumbRadius: controller.isSeeking.value ? 7.5 : 6.0,
-                  thumbGlowRadius: controller.isSeeking.value ? 16.0 : 12.0,
-                  barHeight: 3.0,
-                  // 拖动过程中画面实时跟随手指（逐帧），松手落到精确位置。
-                  onScrubStart: controller.beginScrub,
-                  onScrubUpdate: controller.updateScrub,
-                  onScrubEnd: (at) => controller.endScrub(),
-                );
-              }),
+      child: RepaintBoundary(
+        child: Obx(() {
+          final fs = controller.isFullscreen.value;
+          final insetH = fs ? (MediaQuery.sizeOf(context).width * 0.075).clamp(28.0, 68.0) : 0.0;
+          return Container(
+          padding: const EdgeInsets.only(bottom: 4),
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.bottomCenter,
+              end: Alignment.topCenter,
+              colors: [Color(0xE6000000), Color(0x99000000), Colors.transparent],
+              stops: [0.0, 0.7, 1.0],
             ),
-            // 2. 下层：控制按钮行（左侧播放键+双行堆叠时间，右侧倍速、画幅、旋转、全屏）
-            //
-            // 拖动进度条期间整行隐藏（maintainSize 保留占位以稳定几何）：此刻用户要的是
-            // 「只有一条进度条 + 缓存条」，播放键、倍速、画幅这些都属于「其他的」。
-            Visibility(
-              visible: !controller.isScrubbing.value,
-              maintainSize: true,
-              maintainAnimation: true,
-              maintainState: true,
-              child: Padding(
-                padding: const EdgeInsets.only(left: 4, right: 8, bottom: 2),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // 1. 上层：全宽水平进度条（对齐图2：独立位于按钮上方，浅蓝紫游标与轨道）
+              Padding(
+                padding: EdgeInsets.symmetric(horizontal: fs ? insetH : 12),
+                child: Obx(() {
+                  final hasDuration = controller.duration.value > Duration.zero;
+                  final totalDur = hasDuration
+                      ? controller.duration.value
+                      : const Duration(seconds: 1);
+                  // 拖动进度条时位置由手指决定，优先读 scrubPosition。
+                  final currentPos = controller.isScrubbing.value
+                      ? controller.scrubPosition.value
+                      : controller.isSeeking.value
+                      ? controller.seekPreviewPosition.value
+                      : (hasDuration ? controller.position.value : Duration.zero);
+                  final currentBuffered = hasDuration
+                      ? controller.buffered.value
+                      : Duration.zero;
+
+                  return FrameScrubBar(
+                    progress: currentPos,
+                    buffered: currentBuffered,
+                    total: totalDur,
+                    // 帧率来自当前选中视频轨；拿不到时气泡只显示时间。
+                    frameRate: controller.scrubFrameRate,
+                    progressBarColor: AppTheme.playerAccent,
+                    baseBarColor: Colors.white24,
+                    bufferedBarColor: AppTheme.playerBuffer,
+                    thumbColor: AppTheme.playerAccent,
+                    thumbGlowColor: AppTheme.playerGlow,
+                    thumbRadius: controller.isSeeking.value ? 7.5 : 6.0,
+                    thumbGlowRadius: controller.isSeeking.value ? 16.0 : 12.0,
+                    barHeight: 3.0,
+                    // 拖动过程中画面实时跟随手指（逐帧），松手落到精确位置。
+                    onScrubStart: controller.beginScrub,
+                    onScrubUpdate: controller.updateScrub,
+                    onScrubEnd: (at) => controller.endScrub(),
+                  );
+                }),
+              ),
+              // 2. 下层：控制按钮行（左侧播放键+双行堆叠时间，右侧倍速、画幅、旋转、全屏）
+              //
+              // 拖动进度条期间整行隐藏（maintainSize 保留占位以稳定几何）：此刻用户要的是
+              // 「只有一条进度条 + 缓存条」，播放键、倍速、画幅这些都属于「其他的」。
+              Obx(
+                () => Visibility(
+                  visible: !controller.isScrubbing.value,
+                  maintainSize: true,
+                  maintainAnimation: true,
+                  maintainState: true,
+                  child: Padding(
+                padding: EdgeInsets.only(left: fs ? insetH - 4 : 4, right: fs ? insetH : 8, bottom: fs ? 6 : 2),
                 child: Row(
                   children: [
-                    // 播放/暂停
-                    Obx(
-                      () => IconButton(
-                        icon: Icon(
-                          controller.playing.value
-                              ? Icons.pause_rounded
-                              : Icons.play_arrow_rounded,
-                          color: AppTheme.playerAccent,
-                          size: 30,
-                        ),
-                        onPressed: controller.togglePlay,
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                      icon: Icon(
+                        Icons.skip_previous_rounded,
+                        color: controller.prevPlaylistVideo != null ? AppTheme.playerAccent : Colors.white38,
+                        size: 24,
                       ),
+                      onPressed: controller.playPreviousVideo,
+                    ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+                      icon: Icon(
+                        controller.playing.value
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                        color: AppTheme.playerAccent,
+                        size: 30,
+                      ),
+                      onPressed: controller.togglePlay,
+                    ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                      icon: Icon(
+                        Icons.skip_next_rounded,
+                        color: controller.nextPlaylistVideo != null ? AppTheme.playerAccent : Colors.white38,
+                        size: 24,
+                      ),
+                      onPressed: controller.playNextVideo,
                     ),
                     // 纵向双行堆叠时长：上行当前时间，下行总时长（对齐图2）
                     Expanded(
@@ -782,9 +1193,12 @@ class _PlayerViewState extends State<PlayerView> {
                   ],
                 ),
               ),
+              ),
             ),
           ],
         ),
+      );
+      }),
       ),
     );
   }
@@ -1858,7 +2272,6 @@ class _PlayerViewState extends State<PlayerView> {
     );
   }
 
-  // ------------------------------------------------------------- 相关推荐列表
   Widget _buildRelatedSection(BuildContext context) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,

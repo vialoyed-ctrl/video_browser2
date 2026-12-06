@@ -573,13 +573,7 @@ class _PornHubSearchPageState extends State<PornHubSearchPage> {
       borderRadius: BorderRadius.circular(8),
       child: url == null || url.isEmpty
           ? const Icon(Icons.person_outline)
-          : CachedNetworkImage(
-              imageUrl: url,
-              fit: BoxFit.cover,
-              httpHeaders: const {'Referer': 'https://cn.pornhub.com/'},
-              errorWidget: (_, _, _) =>
-                  const Icon(Icons.image_not_supported_outlined),
-            ),
+          : CachedNetworkImage(key: ValueKey(url), imageUrl: url, memCacheWidth: 240, fit: BoxFit.cover, httpHeaders: const {'Referer': 'https://cn.pornhub.com/'}, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black)),
     ),
   );
 }

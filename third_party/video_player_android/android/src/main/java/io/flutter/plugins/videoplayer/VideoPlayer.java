@@ -88,6 +88,8 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
             .setShouldIncreaseCodecOperatingRate(true)
             .setUseDecodeOnlyFlag(true)
             .build());
+    // Keep nearest-keyframe seek globally so seeking never freezes video while audio plays.
+    exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC);
 
     // Try to get the track selector from the ExoPlayer if it was built with one
     if (exoPlayer.getTrackSelector() instanceof DefaultTrackSelector) {
@@ -112,7 +114,7 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
    * <p>Media3 defaults this to 1000 ms. 500 ms keeps a small startup margin while avoiding an
    * unnecessary full-second wait before the first frame.
    */
-  private static final int BUFFER_FOR_PLAYBACK_MS = 500;
+  private static final int BUFFER_FOR_PLAYBACK_MS = 400;
 
   /**
    * The equivalent threshold after a seek or buffer depletion, in milliseconds. A large value is
@@ -120,11 +122,11 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
    * withholds the first frame until this much data arrives. Keep it short for responsive seeking;
    * the normal rebuffer policy still continues loading after playback resumes.
    */
-  private static final int BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 300;
+  private static final int BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 500;
 
-  /** Media3 defaults, restated so the two tuned values above are the only intentional changes. */
-  private static final int MIN_BUFFER_MS = DefaultLoadControl.DEFAULT_MIN_BUFFER_MS;
-  private static final int MAX_BUFFER_MS = DefaultLoadControl.DEFAULT_MAX_BUFFER_MS;
+  /** Sustained buffer window tuned for smooth playback and instant forward seeks. */
+  private static final int MIN_BUFFER_MS = 15000;
+  private static final int MAX_BUFFER_MS = 60000;
 
   /**
    * Builds the buffer policy applied to every player.
@@ -235,14 +237,14 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
   @UnstableApi
   public void setScrubbingMode(boolean enabled) {
     if (enabled) {
-      // Keep the requested preview frame exact. Scrubbing mode below avoids resetting the decoder
-      // to a keyframe and flushing it for compatible forward seeks within the same GOP.
-      exoPlayer.setSeekParameters(SeekParameters.EXACT);
+      // Use nearest keyframe during active drag for instant, stutter-free preview updates.
+      exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC);
       if (!exoPlayer.isScrubbingModeEnabled()) {
         exoPlayer.setScrubbingModeEnabled(true);
       }
     } else {
-      exoPlayer.setSeekParameters(SeekParameters.EXACT);
+      // Keep CLOSEST_SYNC on release so video resumes immediately in sync with audio.
+      exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC);
       if (exoPlayer.isScrubbingModeEnabled()) {
         exoPlayer.setScrubbingModeEnabled(false);
       }

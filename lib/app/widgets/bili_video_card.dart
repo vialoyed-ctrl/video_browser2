@@ -119,10 +119,16 @@ class BiliVideoCardV extends StatelessWidget {
       child: Material(
         color: Colors.transparent,
         child: InkWell(
-          onTap: onTap,
+          onTap: () {
+            PreloadService.instance.cancelTouchPrewarm();
+            onTap?.call();
+          },
+          onTapCancel: PreloadService.instance.cancelTouchPrewarm,
           onTapDown: (_) {
-            PreloadService.instance.touchDown(video);
-            PlayerService.instance.preOpen(video);
+            PreloadService.instance.scheduleTouchPrewarm(video, () {
+              PreloadService.instance.touchDown(video);
+              PlayerService.instance.preOpen(video);
+            });
           },
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -382,31 +388,12 @@ class BiliVideoCardV extends StatelessWidget {
   Widget _buildCover() {
     final url = video.thumbnailUrl;
     if (url != null && url.isNotEmpty) {
-      return CachedNetworkImage(
-        imageUrl: url,
-        memCacheWidth: 400,
-        maxWidthDiskCache: 600,
-        httpHeaders: _thumbHeadersFor(video),
-        fit: BoxFit.cover,
-        fadeInDuration: Duration.zero,
-        fadeOutDuration: Duration.zero,
-        placeholder: (_, _) => _placeholder(),
-        errorWidget: (_, _, _) => _placeholder(),
-      );
+      return CachedNetworkImage(key: ValueKey(url), imageUrl: url, memCacheWidth: 400, maxWidthDiskCache: 600, httpHeaders: _thumbHeadersFor(video), fit: BoxFit.cover, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black));
     }
     return _placeholder();
   }
 
-  Widget _placeholder() {
-    final hue = (video.title.hashCode.abs() % 360).toDouble();
-    final base = HSLColor.fromAHSL(1, hue, 0.35, 0.45).toColor();
-    return ColoredBox(
-      color: base,
-      child: const Center(
-        child: Icon(Icons.movie_outlined, size: 32, color: Colors.white70),
-      ),
-    );
-  }
+  Widget _placeholder() { return const ColoredBox(color: Colors.black); }
 
   static void _showAuthorSheet(
     BuildContext context,
@@ -551,10 +538,16 @@ class BiliVideoCardH extends StatelessWidget {
     final theme = Theme.of(context);
 
     return InkWell(
-      onTap: onTap,
+      onTap: () {
+        PreloadService.instance.cancelTouchPrewarm();
+        onTap?.call();
+      },
+      onTapCancel: PreloadService.instance.cancelTouchPrewarm,
       onTapDown: (_) {
-        PreloadService.instance.touchDown(video);
-        PlayerService.instance.preOpen(video);
+        PreloadService.instance.scheduleTouchPrewarm(video, () {
+          PreloadService.instance.touchDown(video);
+          PlayerService.instance.preOpen(video);
+        });
       },
       borderRadius: BorderRadius.circular(10),
       child: Padding(
@@ -686,17 +679,7 @@ class BiliVideoCardH extends StatelessWidget {
   Widget _buildCover(BuildContext context) {
     final url = video.thumbnailUrl;
     if (url != null && url.isNotEmpty) {
-      return CachedNetworkImage(
-        imageUrl: url,
-        memCacheWidth: 320,
-        maxWidthDiskCache: 480,
-        httpHeaders: _thumbHeadersFor(video),
-        fit: BoxFit.cover,
-        fadeInDuration: Duration.zero,
-        fadeOutDuration: Duration.zero,
-        placeholder: (_, _) => _placeholder(context),
-        errorWidget: (_, _, _) => _placeholder(context),
-      );
+      return CachedNetworkImage(key: ValueKey(url), imageUrl: url, memCacheWidth: 320, maxWidthDiskCache: 480, httpHeaders: _thumbHeadersFor(video), fit: BoxFit.cover, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black));
     }
     return _placeholder(context);
   }

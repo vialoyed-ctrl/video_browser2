@@ -224,6 +224,7 @@ class SearchController extends GetxController {
   /// 当前内容源是否为 Hanime1（决定用哪套筛选维度）。
   bool get isHanime1 => _source.id == 'hanime1';
   bool get isSite91 => _source.id == 'site91';
+  bool get isTaiAv => _source.id == 'taiav';
 
   List<(String, String)> get activeSortOptions =>
       isHanime1 ? hanime1SortOptions : sortOptions;

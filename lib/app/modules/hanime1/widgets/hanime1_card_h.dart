@@ -102,25 +102,31 @@ class Hanime1CardH extends StatelessWidget {
 
         return InkWell(
           borderRadius: BorderRadius.circular(10),
-          onTap:
-              onTap ??
-              () {
-                // 播放清单不是视频：它没有 m3u8，丢给播放器只会解析失败。
-                if (_isPlaylist) {
-                  final playlistId =
-                      Uri.tryParse(video.detailUrl ?? '')
-                          ?.queryParameters['list'] ??
-                      '';
-                  AppNavigator.toHanime1Playlist(playlistId);
-                  return;
-                }
-                AppNavigator.toPlayer(video);
-              },
+          onTap: () {
+            PreloadService.instance.cancelTouchPrewarm();
+            if (onTap != null) {
+              onTap!();
+              return;
+            }
+            // 播放清单不是视频：它没有 m3u8，丢给播放器只会解析失败。
+            if (_isPlaylist) {
+              final playlistId =
+                  Uri.tryParse(video.detailUrl ?? '')
+                      ?.queryParameters['list'] ??
+                  '';
+              AppNavigator.toHanime1Playlist(playlistId);
+              return;
+            }
+            AppNavigator.toPlayer(video);
+          },
+          onTapCancel: PreloadService.instance.cancelTouchPrewarm,
           onTapDown: (_) {
             // 播放清单没有可预加载的流，跳过预嗅探（否则会白发一次请求）。
             if (_isPlaylist) return;
-            PreloadService.instance.touchDown(video);
-            PlayerService.instance.preOpen(video);
+            PreloadService.instance.scheduleTouchPrewarm(video, () {
+              PreloadService.instance.touchDown(video);
+              PlayerService.instance.preOpen(video);
+            });
           },
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -286,24 +292,11 @@ class Hanime1CardH extends StatelessWidget {
       );
     }
 
-    return CachedNetworkImage(
-      imageUrl: thumb,
-      fit: BoxFit.cover,
-      // 必须限制解码尺寸。hanime1 缩略图原图 1024x576，按原尺寸解码每张 2.25MB；
+    return CachedNetworkImage(key: ValueKey(thumb), imageUrl: thumb, fit: BoxFit.cover, // 必须限制解码尺寸。hanime1 缩略图原图 1024x576，按原尺寸解码每张 2.25MB；
       // 首页一次就有 144 张，全按原图解码约 324MB，而全局 imageCache 上限 40MB
       // （main.dart），结果缓存被反复驱逐 → 反复解码 → 滚动掉帧。
       // 2 列卡片实际显示宽度约 165dp，取 400 足够清晰。
-      memCacheWidth: 400,
-      httpHeaders: const {'Referer': 'https://hanime1.me/'},
-      placeholder: (context, url) => const SizedBox.expand(),
-      errorWidget: (context, url, error) => Center(
-        child: Icon(
-          Icons.broken_image_outlined,
-          color: context.cTextFaint,
-          size: 24,
-        ),
-      ),
-    );
+      memCacheWidth: 400, httpHeaders: const {'Referer': 'https://hanime1.me/'}, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black));
   }
 }
 
@@ -456,11 +449,17 @@ class Hanime1PosterCard extends StatelessWidget {
 
     return InkWell(
       borderRadius: BorderRadius.circular(2),
-      onTap: onTap ?? () => AppNavigator.toPlayer(video),
+      onTap: () {
+        PreloadService.instance.cancelTouchPrewarm();
+        (onTap ?? () => AppNavigator.toPlayer(video))();
+      },
+      onTapCancel: PreloadService.instance.cancelTouchPrewarm,
       onTapDown: onTap == null
           ? (_) {
-              PreloadService.instance.touchDown(video);
-              PlayerService.instance.preOpen(video);
+              PreloadService.instance.scheduleTouchPrewarm(video, () {
+                PreloadService.instance.touchDown(video);
+                PlayerService.instance.preOpen(video);
+              });
             }
           : null,
       child: ClipRRect(
@@ -533,22 +532,8 @@ class Hanime1PosterCard extends StatelessWidget {
         child: Icon(Icons.movie_outlined, color: context.cTextFaint, size: 24),
       );
     }
-    return CachedNetworkImage(
-      imageUrl: thumb,
-      fit: BoxFit.cover,
-      // 3 列卡片实际显示宽度约 110dp，3x 屏约 330px，取 360 足够。
-      memCacheWidth: 360,
-      httpHeaders: const {'Referer': 'https://hanime1.me/'},
-      placeholder: (_, _) => ColoredBox(color: context.cImagePlaceholder),
-      errorWidget: (_, _, _) => ColoredBox(
-        color: context.cImagePlaceholder,
-        child: Icon(
-          Icons.broken_image_outlined,
-          color: context.cTextFaint,
-          size: 22,
-        ),
-      ),
-    );
+    return CachedNetworkImage(key: ValueKey(thumb), imageUrl: thumb, fit: BoxFit.cover, // 3 列卡片实际显示宽度约 110dp，3x 屏约 330px，取 360 足够。
+      memCacheWidth: 360, httpHeaders: const {'Referer': 'https://hanime1.me/'}, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black));
   }
 }
 

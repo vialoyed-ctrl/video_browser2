@@ -39,6 +39,7 @@ void main() {
       'Old fixture',
     );
     expect(user.subscriptions.length, 2);
+    await tester.pump(const Duration(milliseconds: 600));
   });
   testWidgets('Hanime tablet uses four columns rather than fixed two', (
     tester,

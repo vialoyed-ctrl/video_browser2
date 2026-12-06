@@ -44,7 +44,7 @@ void main() {
         c.subscriptionDuration.value = 'fixture-duration';
         c.subscriptionTags.assignAll(['fixture-tag']);
         c.subscriptionBroad.value = true;
-        final old = c.loadSubscriptions();
+        final old = c.loadSubscriptions(forceRefresh: true);
         expect(source.subRequests.length, 1);
         if (mode == 'published') {
           source.subRequests[0].complete(
@@ -66,7 +66,7 @@ void main() {
           auth.userId.value = 'fixture-account-B';
         }
         if (mode == 'lateError') {
-          final current = c.loadSubscriptions();
+          final current = c.loadSubscriptions(forceRefresh: true);
           source.subRequests[0].completeError(StateError('old-account-error'));
           await old;
           expect(
@@ -127,7 +127,7 @@ void main() {
     final source = HanimeListFixture();
     final c = Get.put(Hanime1Controller(source));
     try {
-      final pending = c.loadSubscriptions();
+      final pending = c.loadSubscriptions(forceRefresh: true);
       source.subRequests.single.complete(fixtureSubscriptions('published', 1));
       await pending;
       await Get.delete<Hanime1Controller>();

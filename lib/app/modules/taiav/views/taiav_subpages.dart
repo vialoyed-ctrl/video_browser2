@@ -94,9 +94,7 @@ class _TaiavHomeTabState extends State<TaiavHomeTab>
       final error = _ctrl.homeError.value;
 
       if (loading && (data == null || (data.heroItems.isEmpty && data.sections.isEmpty))) {
-        return ShimmerVideoGrid(
-          crossAxisCount: ResponsiveLayout.isWideScreen(context) ? 4 : 2,
-        );
+        return ShimmerVideoGrid(crossAxisCount: ResponsiveLayout.isWideScreen(context) ? 4 : 2);
       }
       if (data == null || (data.heroItems.isEmpty && data.sections.isEmpty)) {
         return _CenteredMessage(
@@ -459,9 +457,10 @@ class _SectionHeader extends StatelessWidget {
 // =============================================================================
 
 class TaiavHotTab extends StatefulWidget {
-  const TaiavHotTab({super.key, this.controller});
+  const TaiavHotTab({super.key, this.controller, this.fixedPeriod});
 
   final TaiavController? controller;
+  final String? fixedPeriod;
 
   @override
   State<TaiavHotTab> createState() => _TaiavHotTabState();
@@ -497,7 +496,7 @@ class _TaiavHotTabState extends State<TaiavHotTab>
     final cs = Theme.of(context).colorScheme;
 
     return Obx(() {
-      final activeFilter = _ctrl.hotFilter.value;
+      final activeFilter = widget.fixedPeriod ?? _ctrl.hotFilter.value;
       final loading = _ctrl.isHotLoading.value;
       final error = _ctrl.hotErrorMsg.value;
       final allItems = _ctrl.hotItems;
@@ -513,7 +512,7 @@ class _TaiavHotTabState extends State<TaiavHotTab>
             parent: BouncingScrollPhysics(),
           ),
           slivers: <Widget>[
-            SliverPersistentHeader(
+            if (widget.fixedPeriod == null) SliverPersistentHeader(
               pinned: true,
               delegate: _StickyHeaderDelegate(
                 height: 56,
@@ -567,9 +566,7 @@ class _TaiavHotTabState extends State<TaiavHotTab>
             ),
             if (loading && allItems.isEmpty)
               SliverToBoxAdapter(
-                child: ShimmerVideoGrid(
-                  crossAxisCount: ResponsiveLayout.isWideScreen(context) ? 4 : 2,
-                ),
+                child: ShimmerVideoGrid(crossAxisCount: ResponsiveLayout.isWideScreen(context) ? 4 : 2),
               )
             else if (error.isNotEmpty && allItems.isEmpty)
               SliverFillRemaining(
@@ -771,9 +768,7 @@ class _TaiavDiscoverTabState extends State<TaiavDiscoverTab>
             ),
             if (loading && groups.isEmpty)
               SliverToBoxAdapter(
-                child: ShimmerVideoGrid(
-                  crossAxisCount: ResponsiveLayout.isWideScreen(context) ? 4 : 2,
-                ),
+                child: const SizedBox.shrink(),
               )
             else if (filteredGroups.isEmpty)
               SliverFillRemaining(
@@ -1432,20 +1427,7 @@ class _TaiavCoverImage extends StatelessWidget {
       );
     }
 
-    return CachedNetworkImage(
-      imageUrl: clean,
-      fit: BoxFit.cover,
-      memCacheWidth: isHero ? 720 : 360,
-      fadeInDuration: const Duration(milliseconds: 120),
-      placeholder: (_, _) => ColoredBox(color: cs.surfaceContainerHighest),
-      errorWidget: (_, _, _) => ColoredBox(
-        color: cs.surfaceContainerHighest,
-        child: Icon(
-          Icons.broken_image_outlined,
-          color: cs.onSurfaceVariant.withValues(alpha: 0.5),
-        ),
-      ),
-    );
+    return CachedNetworkImage(key: ValueKey(clean), imageUrl: clean, fit: BoxFit.cover, memCacheWidth: isHero ? 720 : 360, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black));
   }
 }
 

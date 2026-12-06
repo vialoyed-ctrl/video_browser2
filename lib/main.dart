@@ -1,6 +1,7 @@
 /// 应用入口。
 library;
 
+import 'dart:io' show Platform;
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:dynamic_color/dynamic_color.dart';
@@ -24,6 +25,7 @@ import 'app/core/app_logger.dart';
 import 'app/services/player_service.dart';
 import 'app/services/pornhub_auth_service.dart';
 import 'app/services/preload_service.dart';
+import 'app/services/smart_preload_service.dart';
 import 'app/services/user_service.dart';
 import 'app/services/grid_layout_settings.dart';
 import 'app/widgets/grid_layout_scope.dart';
@@ -171,7 +173,8 @@ Future<void> main() async {
   // 并行初始化视频预加载服务与本地极速代理引擎
   await Future.wait<void>(<Future<void>>[
     PreloadService.instance.init(),
-    HlsCacheProxy.instance.init(),
+    SmartPreloadService.instance.init(),
+    if (!Platform.isAndroid) HlsCacheProxy.instance.init(),
   ]);
 
   runApp(const VideoBrowserApp());

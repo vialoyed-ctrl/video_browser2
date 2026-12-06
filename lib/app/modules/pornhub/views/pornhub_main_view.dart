@@ -11,6 +11,7 @@
 library;
 
 import 'package:flutter/material.dart';
+import '../../../shared/widgets/sliding_sub_viewport.dart';
 import 'package:get/get.dart';
 
 import '../../../routes/app_navigator.dart';
@@ -197,13 +198,12 @@ class _LazyPornHubEmbeddedTabsState extends State<_LazyPornHubEmbeddedTabs> {
     return Obx(() {
       final currentIdx = widget.ctrl.currentTabIndex.value.clamp(0, 3);
       _tabAt(currentIdx);
-      return IndexedStack(
-        index: currentIdx,
-        children: List<Widget>.generate(
-          4,
-          (i) => _cachedTabs[i] ?? const SizedBox.shrink(),
-          growable: false,
-        ),
+      return NestedSwipePageView(
+        provideScopeToChildren: true,
+        itemCount: 4,
+        currentIndex: currentIdx,
+        onIndexChanged: widget.ctrl.switchTab,
+        itemBuilder: (ctx, idx) => KeepAlivePage(child: _tabAt(idx)),
       );
     });
   }

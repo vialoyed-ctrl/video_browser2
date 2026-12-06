@@ -49,14 +49,7 @@ class PornHubPlaylistCard extends StatelessWidget {
                 fit: StackFit.expand,
                 children: [
                   if (playlist.coverUrl?.isNotEmpty == true)
-                    CachedNetworkImage(
-                      imageUrl: playlist.coverUrl!,
-                      httpHeaders: const {'Referer': 'https://cn.pornhub.com/'},
-                      fit: BoxFit.cover,
-                      memCacheWidth: 600,
-                      placeholder: (_, _) => fallback,
-                      errorWidget: (_, _, _) => fallback,
-                    )
+                    CachedNetworkImage(key: ValueKey(playlist.coverUrl!), imageUrl: playlist.coverUrl!, httpHeaders: const {'Referer': 'https://cn.pornhub.com/'}, fit: BoxFit.cover, memCacheWidth: 600, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black))
                   else
                     fallback,
                   Positioned(

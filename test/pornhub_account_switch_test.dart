@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_browser/app/data/models/pornhub_models.dart';
 import 'package:video_browser/app/data/models/video_item.dart';
 import 'package:video_browser/app/data/sources/pornhub_source.dart';
@@ -23,7 +24,10 @@ class AccountLists extends PornHubSource {
   }
 
   @override
-  Future<List<PornHubPlaylist>> fetchPublicPlaylists({int page = 1}) {
+  Future<List<PornHubPlaylist>> fetchPublicPlaylists({
+    int page = 1,
+    bool forceRefresh = false,
+  }) {
     final c = Completer<List<PornHubPlaylist>>();
     owned.add(c);
     return c.future;
@@ -38,6 +42,10 @@ class AccountLists extends PornHubSource {
 
   @override
   Future<VideoPage> fetchPlaylistVideos(String id, {int page = 1}) async =>
+      const VideoPage.empty();
+
+  @override
+  Future<VideoPage> fetchPersonalPlaylistVideos(String id, {int page = 1}) async =>
       const VideoPage.empty();
 }
 
@@ -71,6 +79,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late PornHubAuthService auth;
   setUp(() {
+    SharedPreferences.setMockInitialValues({});
     Get.testMode = true;
     auth = PornHubAuthService()..username.value = 'first';
     auth.isLoggedIn.value = true;
@@ -87,9 +96,14 @@ void main() {
     c.historyTotal.value = 48;
     c.creatorCounts['old'] = 20;
     c.selectedCreator.value = '/model/old';
-    final a = c.loadMyPlaylists(),
-        b = c.loadPublicPlaylists(),
-        h = c.loadHistory();
+    final a = c.loadMyPlaylists(force: true),
+        b = c.loadPublicPlaylists(force: true),
+        h = c.loadHistory(force: true);
+    while (source.saved.isEmpty ||
+        source.owned.isEmpty ||
+        source.recent.isEmpty) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
     auth.username.value = 'second';
     expect(c.myPlaylists, isEmpty);
     expect(c.publicPlaylists, isEmpty);
@@ -98,7 +112,10 @@ void main() {
     expect(c.selectedPlaylistId.value, isNull);
     expect(c.creatorCounts, isEmpty);
     expect(c.selectedCreator.value, PornHubController.allSubs);
-    final n = c.loadMyPlaylists(), o = c.loadPublicPlaylists();
+    final n = c.loadMyPlaylists(force: true), o = c.loadPublicPlaylists(force: true);
+    while (source.saved.length < 2 || source.owned.length < 2) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
     source.saved[1].complete([saved]);
     source.owned[1].complete([owned]);
     await Future.wait([n, o]);
@@ -117,6 +134,8 @@ void main() {
     expect(c.publicPlaylists.single.id, '3'); // “我的片单” is created.
     expect(c.history, isEmpty);
     expect(c.historyTotal.value, isNull);
+    expect(c.selectedPlaylistId.value, isNull);
+    c.selectMineSlot(section: 2);
     expect(c.selectedPlaylistId.value, '2');
     auth
         .sessionRevision

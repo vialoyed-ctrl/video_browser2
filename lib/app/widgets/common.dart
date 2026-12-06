@@ -40,14 +40,8 @@ class VideoThumbnail extends StatelessWidget {
           fit: StackFit.expand,
           children: <Widget>[
             if (url != null && url.isNotEmpty)
-              CachedNetworkImage(
-                imageUrl: url,
-                memCacheWidth:
-                    (width * MediaQuery.devicePixelRatioOf(context)).round(),
-                fit: BoxFit.cover,
-                placeholder: (_, _) => _placeholder(context),
-                errorWidget: (_, _, _) => _placeholder(context),
-              )
+              CachedNetworkImage(key: ValueKey(url), imageUrl: url, memCacheWidth:
+                    (width * MediaQuery.devicePixelRatioOf(context)).round(), fit: BoxFit.cover, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black))
             else
               _placeholder(context),
             if (video.duration != null)

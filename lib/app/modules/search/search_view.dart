@@ -199,18 +199,7 @@ class _Hanime1StudioGridSliver extends StatelessWidget {
                                 color: context.cTextFaint,
                                 size: 34,
                               )
-                            : CachedNetworkImage(
-                                imageUrl: item.thumbnailUrl!,
-                                fit: BoxFit.contain,
-                                placeholder: (_, _) => ColoredBox(
-                                  color: context.cImagePlaceholder,
-                                ),
-                                errorWidget: (_, _, _) => Icon(
-                                  Icons.business,
-                                  color: context.cTextFaint,
-                                  size: 34,
-                                ),
-                              ),
+                            : CachedNetworkImage(key: ValueKey(item.thumbnailUrl!), imageUrl: item.thumbnailUrl!, memCacheWidth: 240, fit: BoxFit.contain, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black)),
                       ),
                     ),
                   ),
@@ -354,7 +343,7 @@ class _SearchViewState extends State<SearchView> {
                     ),
 
                     // 2. 官方 5 维筛选卡片（TaiAV 暂不支持多维筛选，隐藏避免无效按钮）
-                    if (SourceRegistry.defaultSource.id != 'taiav')
+                    if (!controller.isTaiAv)
                       SliverToBoxAdapter(
                         child: _buildOfficialFilterCard(context),
                       ),

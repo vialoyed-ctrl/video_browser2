@@ -25,6 +25,54 @@ class Site91MdCategoryBar extends StatefulWidget {
 
 class _Site91MdCategoryBarState extends State<Site91MdCategoryBar> {
   bool _expanded = false;
+  final ScrollController _barScroll = ScrollController();
+  final Map<String, GlobalKey> _chipKeys = <String, GlobalKey>{};
+
+  GlobalKey _keyFor(String? id) =>
+      _chipKeys.putIfAbsent(id ?? '__home__', GlobalKey.new);
+
+  @override
+  void didUpdateWidget(covariant Site91MdCategoryBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.selectedId != widget.selectedId) {
+      _scrollSelectedIntoView();
+    }
+  }
+
+  @override
+  void dispose() {
+    _barScroll.dispose();
+    super.dispose();
+  }
+
+  void _scrollSelectedIntoView() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _expanded) return;
+      final ctx = _chipKeys[widget.selectedId ?? '__home__']?.currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.35,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+        return;
+      }
+      if (!_barScroll.hasClients) return;
+      final idx = widget.selectedId == null
+          ? 0
+          : (widget.categories.indexWhere((c) => c.id == widget.selectedId) + 1);
+      if (idx < 0) return;
+      final target = (idx * 88.0 - _barScroll.position.viewportDimension * 0.35)
+          .clamp(0.0, _barScroll.position.maxScrollExtent);
+      _barScroll.animateTo(
+        target,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      );
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
@@ -82,6 +130,7 @@ class _Site91MdCategoryBarState extends State<Site91MdCategoryBar> {
                         style: Theme.of(context).textTheme.titleSmall,
                       )
                     : ListView.separated(
+                        controller: _barScroll,
                         scrollDirection: Axis.horizontal,
                         padding: const EdgeInsets.symmetric(
                           vertical: 8,
@@ -89,8 +138,10 @@ class _Site91MdCategoryBarState extends State<Site91MdCategoryBar> {
                         ),
                         itemCount: entries.length,
                         separatorBuilder: (_, _) => const SizedBox(width: 8),
-                        itemBuilder: (context, index) =>
-                            _chip(context, entries[index]),
+                        itemBuilder: (context, index) => KeyedSubtree(
+                          key: _keyFor(entries[index]?.id),
+                          child: _chip(context, entries[index]),
+                        ),
                       ),
               ),
               if (widget.loading)

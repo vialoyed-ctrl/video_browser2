@@ -76,10 +76,65 @@ void main() {
     adapter.requests.clear();
     await source.markWatched('clip:test');
     expect(adapter.requests.single.uri.path, '/view_clip.php');
-    expect(
-      '${adapter.requests.single.headers['Cookie']}',
-      contains('account-session'),
+    expect('${adapter.requests.single.headers['Cookie']}', contains('account-session'));
+  });
+
+  test('creator browsing is anonymous and personal lists use the account', () async {
+    adapter.page = padded(
+      '<h1>Fixture</h1><ul>${video('fixture')}</ul>',
     );
+
+    await source.fetchCreatorProfile('/model/fixture');
+    await source.fetchCreatorTotalCount('/model/fixture');
+    await source.fetchCreatorVideos('/model/fixture');
+    await source.fetchCreatorClips('/model/fixture');
+    await source.fetchBrowse('/video');
+    await source.fetchDetailExtra('fixture');
+    await source.fetchPlaylistDetails('12');
+    expect(adapter.requests, isNotEmpty);
+    for (final request in adapter.requests) {
+      expect('${request.headers['Cookie']}', isNot(contains('account-session')));
+    }
+
+    adapter.requests.clear();
+    await source.fetchFavorites();
+    await source.fetchHistory();
+    await source.fetchUserPlaylists();
+    await source.fetchPersonalPlaylistDetails('12');
+    expect(adapter.requests, hasLength(4));
+    for (final request in adapter.requests) {
+      expect('${request.headers['Cookie']}', contains('account-session'));
+    }
+  });
+
+  test('account creator and video details are read only when requested', () async {
+    adapter.page = padded('<h1>Fixture</h1><ul>${video('fixture')}</ul>');
+    await source.fetchCreatorProfile('/model/fixture');
+    await source.fetchDetailExtra('fixture');
+    expect(adapter.requests, hasLength(2));
+    for (final request in adapter.requests) {
+      expect('${request.headers['Cookie']}', isNot(contains('account-session')));
+    }
+
+    await source.fetchAccountCreatorProfile('/model/fixture');
+    await source.fetchAccountDetailExtra('fixture');
+    for (final request in adapter.requests.skip(2)) {
+      expect('${request.headers['Cookie']}', contains('account-session'));
+    }
+  });
+
+  test('explicit subscription, favourite and save use account credentials', () async {
+    adapter.page = '{"success":true}';
+    expect((await source.setCreatorSubscription('/model/subscribe_add_json?id=7')).ok, true);
+    expect((await source.setFavourite(videoId: '7', token: 'fixture-token', remove: false)).ok, true);
+    expect((await source.addVideoToPlaylist(pid: '12', vid: '7', token: 'fixture-token')).ok, true);
+    expect(adapter.requests, hasLength(3));
+    for (final request in adapter.requests) {
+      expect('${request.headers['Cookie']}', contains('account-session'));
+    }
+    adapter.action = '{"success":false,"message":"Denied"}';
+    expect((await source.setFavourite(videoId: '7', token: 'fixture-token', remove: false)).ok, false);
+    expect((await source.addVideoToPlaylist(pid: '12', vid: '7', token: 'fixture-token')).ok, false);
   });
 
   test('account playlist scope excludes header and sidebar, preserves empty playlists and website order', () async {

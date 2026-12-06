@@ -235,4 +235,75 @@ void main() {
       }
     }
   });
+
+  test('sliding window caps ahead prefetch and pause/resume gates work', () async {
+    const chunkCount = 14;
+    final bytes = List<int>.generate(
+      chunkCount * HanimeMp4RangeProxy.chunkSize,
+      (index) => (index * 17) & 0xff,
+    );
+    var requestedChunks = <int>[];
+    final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final originSub = origin.listen((request) async {
+      final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
+      final parsed = HanimeMp4RangeProxy.parseByteRange(
+        rangeHeader,
+        totalLength: bytes.length,
+      )!;
+      final end = parsed.end ?? (bytes.length - 1);
+      requestedChunks.add(parsed.start ~/ HanimeMp4RangeProxy.chunkSize);
+      request.response.statusCode = HttpStatus.partialContent;
+      request.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+      request.response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes ${parsed.start}-$end/${bytes.length}',
+      );
+      request.response.contentLength = end - parsed.start + 1;
+      request.response.add(bytes.sublist(parsed.start, end + 1));
+      await request.response.close();
+    });
+
+    final cacheDir = await Directory.systemTemp.createTemp('hanime_window_');
+    final proxy = HanimeMp4RangeProxy.instance;
+    try {
+      await proxy.close();
+      proxy.setPrefetchEnabled(true);
+      proxy.setPlaybackPaused(false);
+      proxy.setAppBackgrounded(false);
+      await proxy.init(cacheDirectory: cacheDir);
+
+      final upstreamUrl =
+          'http://127.0.0.1:${origin.port}/watch/window-test.mp4';
+      await proxy.prefetchInitial(
+        videoId: 'window-test',
+        url: upstreamUrl,
+        referer: 'https://hanime1.me/watch?v=window-test',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      // Window is chunk 0 + 10 lookahead chunks (0..10) => should NOT fetch chunk 12 or 13.
+      expect(requestedChunks.contains(12), isFalse);
+      expect(requestedChunks.contains(13), isFalse);
+
+      // Pause gate stops further prefetches; prioritizeSeek jumps window safely.
+      proxy.setPlaybackPaused(true);
+      proxy.prioritizeSeek(
+        'window-test',
+        const Duration(seconds: 110),
+        const Duration(seconds: 140),
+      );
+      proxy.setPlaybackPaused(false);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(requestedChunks.any((idx) => idx >= 10), isTrue);
+    } finally {
+      proxy.setPlaybackPaused(false);
+      proxy.setAppBackgrounded(false);
+      await proxy.close();
+      proxy.setPrefetchEnabled(false);
+      await originSub.cancel();
+      await origin.close(force: true);
+      if (await cacheDir.exists()) {
+        await cacheDir.delete(recursive: true);
+      }
+    }
+  });
 }

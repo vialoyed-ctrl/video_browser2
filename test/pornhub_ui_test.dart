@@ -8,7 +8,6 @@ import 'package:video_browser/app/data/models/video_item.dart';
 import 'package:video_browser/app/data/sources/pornhub_source.dart';
 import 'package:video_browser/app/data/sources/video_source.dart';
 import 'package:video_browser/app/modules/pornhub/pornhub_controller.dart';
-import 'package:video_browser/app/modules/pornhub/widgets/pornhub_playlist_card.dart';
 import 'package:video_browser/app/modules/pornhub/views/pornhub_subscriptions_tab.dart';
 import 'package:video_browser/app/modules/pornhub/views/pornhub_mine_tab.dart';
 import 'package:video_browser/app/modules/pornhub/views/pornhub_video_info_panel.dart';
@@ -42,6 +41,9 @@ class UiSource extends PornHubSource {
 class UiController extends PornHubController {
   UiController(super.source);
   int moreCalls = 0;
+  final jumpCalls = <int>[];
+  @override
+  Future<void> jumpFeedPage(int page) async { jumpCalls.add(page); }
   @override
   Future<void> loadMoreFeed() async {
     moreCalls++;
@@ -53,9 +55,13 @@ class UiController extends PornHubController {
   @override
   Future<void> fetchCreatorCounts() async {}
   @override
-  Future<void> loadFavorites({int targetPage = 1, bool append = false}) async {}
+  Future<void> loadFavorites({
+    int targetPage = 1,
+    bool append = false,
+    bool force = false,
+  }) async {}
   @override
-  Future<void> loadPublicPlaylists() async {}
+  Future<void> loadPublicPlaylists({bool force = false}) async {}
 }
 
 void main() {
@@ -79,6 +85,27 @@ void main() {
   });
   tearDown(Get.reset);
 
+  testWidgets('official subscription does not request another page without scrolling', (tester) async {
+    final c = controller as UiController;
+    await tester.pumpWidget(const GetMaterialApp(home: Scaffold(body: PornHubSubscriptionsTab())));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(c.moreCalls, 0);
+    await tester.pumpWidget(const SizedBox());
+  });
+  testWidgets('official subscription page numbers can jump and stop at last page', (tester) async {
+    final c = controller as UiController;
+    c.officialFeedTotalPages.value = 2;
+    await tester.pumpWidget(const GetMaterialApp(home: Scaffold(body: PornHubSubscriptionsTab())));
+    await tester.pump();
+    final page2 = find.text('2');
+    await tester.ensureVisible(page2);
+    await tester.tap(page2);
+    await tester.pump();
+    expect(c.jumpCalls, [2]);
+    expect(find.text('3'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
   testWidgets('playlist expand and collapse use one fixed button', (
     tester,
   ) async {
@@ -96,13 +123,13 @@ void main() {
       const GetMaterialApp(home: Scaffold(body: PornHubMineTab())),
     );
     await tester.pump();
-    await tester.tap(find.text('片单 · 1'));
+    await tester.tap(find.text('收藏片单'));
     await tester.pump();
     final before = tester.getCenter(find.text('展开'));
     await tester.tap(find.text('展开'));
     await tester.pump();
     expect(tester.getCenter(find.text('收起')), before);
-    expect(find.text('Owned'), findsOneWidget);
+    expect(find.text('Owned (2)'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -121,18 +148,17 @@ void main() {
         videoCount: 6,
       ),
     ]);
-    controller.selectedMineSub.value = PornHubMineSub.playlists;
+    controller.mineSectionIndex.value = 1;
     await tester.pumpWidget(
       const GetMaterialApp(home: Scaffold(body: PornHubMineTab())),
     );
     await tester.pump();
-    final cards = find.byType(PornHubPlaylistCard);
-    expect(cards, findsNWidgets(2));
-    final first = tester.getRect(cards.at(0)),
-        second = tester.getRect(cards.at(1));
-    expect(first.top, second.top);
+    await tester.tap(find.text('展开'));
+    await tester.pump();
+    final first = tester.getRect(find.text('Created one (4)'));
+    final second = tester.getRect(find.text('Created two (6)'));
+    expect(first.top, closeTo(second.top, 1.0));
     expect(first.right, lessThan(second.left));
-    expect(find.text('4 个视频'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

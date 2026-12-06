@@ -25,10 +25,12 @@ class HanimeMp4RangeProxy {
   // Larger MP4 ranges reduce request/seek churn and give list preloads a more
   // useful head buffer. Android Media3 uses the same value for its progressive
   // preload window, so 1 configured block now means 2 MiB instead of 512 KiB.
-  static const int chunkSize = 2 * 1024 * 1024;
+  static const int chunkSize = 1024 * 1024;
   static const int prefetchConcurrency = 6;
+  static const int _lookaheadChunks = 10;
   static const int _maxConcurrentDownloads = 6;
-  static const int _maxConcurrentPrefetches = 4;
+  static const int _maxConcurrentPrefetches = 3;
+  void Function(String videoId, double fraction)? onProgressUpdate;
   static final RegExp _byteRangeRe = RegExp(r'^bytes=(\d*)-(\d*)$');
   int _maxCacheBytesPerVideo = 250 * 1024 * 1024;
   int _maxCacheBytesTotal = 500 * 1024 * 1024;
@@ -49,6 +51,9 @@ class HanimeMp4RangeProxy {
   Directory? _cacheRoot;
   Future<void>? _initTask;
   bool _prefetchEnabled = true;
+  bool _playbackPaused = false;
+  bool _appBackgrounded = false;
+  DateTime? _lastProgressNotifiedAt;
   final Map<String, _Mp4State> _states = <String, _Mp4State>{};
   final Queue<_QueuedRangeDownload> _downloadQueue =
       Queue<_QueuedRangeDownload>();
@@ -137,20 +142,84 @@ class HanimeMp4RangeProxy {
     _prefetchEnabled = enabled;
     if (!enabled) {
       _foregroundKey = null;
-      for (final state in _states.values) {
-        state.wholeCacheGeneration++;
-        for (final transfer in state.transfers.values) {
-          if (!transfer.foreground) {
-            transfer.cancelToken.cancel('prefetch disabled');
-          }
+      _cancelBackgroundPrefetches('prefetch disabled');
+    }
+  }
+
+  void setPlaybackPaused(bool paused) {
+    if (_playbackPaused == paused) return;
+    _playbackPaused = paused;
+    if (paused) {
+      _cancelBackgroundPrefetches('playback paused');
+    } else if (!_appBackgrounded && _prefetchEnabled) {
+      final fg = _foregroundKey == null ? null : _states[_foregroundKey];
+      if (fg != null && fg.playbackIndex != null) {
+        _scheduleAhead(fg, fg.playbackIndex! + 1);
+      }
+    }
+  }
+
+  void setAppBackgrounded(bool backgrounded) {
+    if (_appBackgrounded == backgrounded) return;
+    _appBackgrounded = backgrounded;
+    if (backgrounded) {
+      _cancelBackgroundPrefetches('app backgrounded');
+    } else if (!_playbackPaused && _prefetchEnabled) {
+      final fg = _foregroundKey == null ? null : _states[_foregroundKey];
+      if (fg != null && fg.playbackIndex != null) {
+        _scheduleAhead(fg, fg.playbackIndex! + 1);
+      }
+    }
+  }
+
+  void _cancelBackgroundPrefetches(String reason) {
+    for (final state in _states.values) {
+      state.wholeCacheGeneration++;
+      for (final transfer in state.transfers.values) {
+        if (!transfer.foreground) {
+          transfer.cancelToken.cancel(reason);
         }
       }
-      for (final queued in _downloadQueue.toList()) {
-        if (!queued.prefetch) continue;
-        _downloadQueue.remove(queued);
-        if (!queued.completer.isCompleted) queued.completer.complete(false);
+    }
+    for (final queued in _downloadQueue.toList()) {
+      if (!queued.prefetch) continue;
+      _downloadQueue.remove(queued);
+      if (!queued.completer.isCompleted) queued.completer.complete(false);
+    }
+    _pumpDownloadQueue();
+  }
+
+  void prioritizeSeek(String videoId, Duration target, Duration totalDuration) {
+    _Mp4State? state;
+    if (_foregroundKey != null && _states[_foregroundKey]?.videoId == videoId) {
+      state = _states[_foregroundKey];
+    } else {
+      for (final candidate in _states.values) {
+        if (candidate.videoId == videoId) {
+          state = candidate;
+          break;
+        }
       }
-      _pumpDownloadQueue();
+    }
+    if (state == null ||
+        state.totalLength == null ||
+        totalDuration <= Duration.zero) {
+      return;
+    }
+    final chunkCount = (state.totalLength! + chunkSize - 1) ~/ chunkSize;
+    if (chunkCount <= 0) return;
+    final frac = (target.inMilliseconds / totalDuration.inMilliseconds).clamp(
+      0.0,
+      1.0,
+    );
+    final targetChunk = ((frac * state.totalLength!) / chunkSize).floor().clamp(
+      0,
+      chunkCount - 1,
+    );
+    _prioritizeWindow(state, targetChunk, cancelSameVideoOutOfWindow: true);
+    unawaited(_ensureChunk(state, targetChunk, prefetch: false).catchError((_) => false));
+    if (_prefetchEnabled && !_playbackPaused && !_appBackgrounded) {
+      _scheduleAhead(state, targetChunk + 1);
     }
   }
 
@@ -187,26 +256,28 @@ class HanimeMp4RangeProxy {
   /// Warm the first byte range immediately, then keep a short playback window
   /// ahead and fill the rest of the file in the background when it fits the
   /// configured per-video cache budget.
-  Future<void> prefetchInitial({
+  Future<bool> prefetchInitial({
     required String videoId,
     required String url,
     required String referer,
     bool firstChunkOnly = false,
   }) async {
-    if (!_prefetchEnabled || !isMp4Url(url)) return;
+    if (!_prefetchEnabled || !isMp4Url(url)) return false;
     await init();
-    if (port == 0) return;
+    if (port == 0) return false;
     try {
       final state = await _stateFor(videoId, url, referer);
       _prioritizeWindow(state, 0);
       final ready = await _ensureChunk(state, 0, prefetch: firstChunkOnly);
-      if (!ready) return;
-      if (!firstChunkOnly) {
+      if (!ready) return false;
+      if (!firstChunkOnly && !_playbackPaused && !_appBackgrounded) {
+        state.playbackIndex = 0;
         _scheduleAhead(state, 1);
-        unawaited(_cacheRemainingChunks(state, 1));
       }
+      return true;
     } catch (error) {
       AppLogger.w('HanimeMp4Range', '首段预热失败: $error');
+      return false;
     }
   }
 
@@ -253,7 +324,7 @@ class HanimeMp4RangeProxy {
     final state = _states.putIfAbsent(
       key,
       () =>
-          _Mp4State(key: key, url: url, referer: referer, directory: directory),
+          _Mp4State(key: key, videoId: videoId, url: url, referer: referer, directory: directory),
     );
     state.lastAccessAt = DateTime.now();
     return state;
@@ -362,7 +433,9 @@ class HanimeMp4RangeProxy {
       }
       await request.response.close();
       unawaited(_pruneCache(state));
-      if (_prefetchEnabled) _scheduleAhead(state, lastIndex + 1);
+      if (_prefetchEnabled && !_playbackPaused && !_appBackgrounded) {
+        _scheduleAhead(state, lastIndex + 1);
+      }
     } catch (error) {
       try {
         request.response.statusCode = HttpStatus.badGateway;
@@ -407,13 +480,18 @@ class HanimeMp4RangeProxy {
           state.inFlight.remove(index);
           state.transfers.remove(index);
         }
+        _notifyProgress(state);
         if (prefetch) unawaited(_pruneCache(state));
       }
     }());
     return task;
   }
 
-  void _prioritizeWindow(_Mp4State state, int firstIndex) {
+  void _prioritizeWindow(
+    _Mp4State state,
+    int firstIndex, {
+    bool cancelSameVideoOutOfWindow = false,
+  }) {
     final previousKey = _foregroundKey;
     if (previousKey != state.key) {
       final previousState = previousKey == null ? null : _states[previousKey];
@@ -434,11 +512,30 @@ class HanimeMp4RangeProxy {
         if (!queued.completer.isCompleted) queued.completer.complete(false);
       }
     }
+    final jumped =
+        cancelSameVideoOutOfWindow ||
+        (state.playbackIndex != null &&
+            (firstIndex - state.playbackIndex!).abs() > 2);
+    if (jumped) {
+      final windowEnd = firstIndex + _lookaheadChunks;
+      for (final entry in state.transfers.entries.toList()) {
+        if (!entry.value.foreground &&
+            (entry.key < firstIndex || entry.key > windowEnd)) {
+          entry.value.cancelToken.cancel('seek window shifted');
+        }
+      }
+      for (final queued in _downloadQueue.toList()) {
+        if (queued.videoKey == state.key &&
+            queued.prefetch &&
+            (queued.index < firstIndex || queued.index > windowEnd)) {
+          _downloadQueue.remove(queued);
+          state.prefetchQueued.remove(queued.index);
+          if (!queued.completer.isCompleted) queued.completer.complete(false);
+        }
+      }
+    }
     _foregroundKey = state.key;
     state.playbackIndex = firstIndex;
-    // Keep same-video background cache fills running across seeks. Four slots
-    // are capped for speculative work, leaving two of the six download slots
-    // available to foreground range requests. Switching videos cancels old fills.
   }
 
   void _prioritizeQueuedChunk(_Mp4State state, int index) {
@@ -462,6 +559,7 @@ class HanimeMp4RangeProxy {
     final file = File(_chunkPath(state, index));
     if (await file.exists() && await file.length() > 0) {
       state.markAccess(index);
+      state.cachedChunks.add(index);
       final now = DateTime.now();
       final lastTouched = state.diskTouchAt[index];
       if (lastTouched == null ||
@@ -487,100 +585,14 @@ class HanimeMp4RangeProxy {
       prefetch: prefetch,
     );
     final success = await task;
-    if (success) state.markAccess(index);
+    if (success) {
+      state.markAccess(index);
+      state.cachedChunks.add(index);
+    }
     return success;
   }
 
-  Future<void> _cacheRemainingChunks(_Mp4State state, int firstIndex) async {
-    final existing = state.wholeCacheTask;
-    if (existing != null) return existing;
-    final generation = state.wholeCacheGeneration;
-    final task = _fillRemainingChunks(state, firstIndex, generation);
-    state.wholeCacheTask = task;
-    try {
-      await task;
-    } catch (error) {
-      AppLogger.w('HanimeMp4Range', '后台全片缓存异常: $error');
-    } finally {
-      if (identical(state.wholeCacheTask, task)) state.wholeCacheTask = null;
-    }
-  }
 
-  Future<void> _fillRemainingChunks(
-    _Mp4State state,
-    int firstIndex,
-    int generation,
-  ) async {
-    final totalLength = state.totalLength;
-    if (!_prefetchEnabled ||
-        _closing ||
-        totalLength == null ||
-        state.supportsRanges != true) {
-      return;
-    }
-    if (totalLength > _maxCacheBytesPerVideo) {
-      AppLogger.i(
-        'HanimeMp4Range',
-        '视频大小 ${(totalLength / 1024 / 1024).toStringAsFixed(1)}MB '
-            '超过单视频缓存上限 '
-            '${(_maxCacheBytesPerVideo / 1024 / 1024).toStringAsFixed(0)}MB，'
-            '仅缓存已播放与前方分段',
-      );
-      return;
-    }
-
-    final chunkCount = (totalLength + chunkSize - 1) ~/ chunkSize;
-    var cacheComplete = true;
-    AppLogger.i(
-      'HanimeMp4Range',
-      '后台补全 MP4 缓存：$chunkCount 段，'
-          '${(totalLength / 1024 / 1024).toStringAsFixed(1)}MB',
-    );
-    for (
-      var batchStart = firstIndex;
-      batchStart < chunkCount &&
-          _prefetchEnabled &&
-          !_closing &&
-          generation == state.wholeCacheGeneration;
-      batchStart += _maxConcurrentPrefetches
-    ) {
-      final batchEnd = math.min(
-        batchStart + _maxConcurrentPrefetches,
-        chunkCount,
-      );
-      final results = await Future.wait<bool>([
-        for (var index = batchStart; index < batchEnd; index++)
-          _ensureChunk(state, index, prefetch: true).catchError((_) => false),
-      ]);
-      if (results.any((success) => !success) &&
-          generation == state.wholeCacheGeneration &&
-          _prefetchEnabled) {
-        // A seek or transient network failure may cancel a background range.
-        // Retry only once to avoid a stuck or endlessly retrying cache worker.
-        for (var offset = 0; offset < results.length; offset++) {
-          if (results[offset]) continue;
-          final index = batchStart + offset;
-          if (generation != state.wholeCacheGeneration || !_prefetchEnabled) {
-            return;
-          }
-          await Future<void>.delayed(const Duration(milliseconds: 250));
-          final retried = await _ensureChunk(
-            state,
-            index,
-            prefetch: true,
-          ).catchError((_) => false);
-          if (!retried) cacheComplete = false;
-        }
-      }
-    }
-    if (generation == state.wholeCacheGeneration && _prefetchEnabled) {
-      if (cacheComplete) {
-        AppLogger.i('HanimeMp4Range', 'MP4 后台全片缓存完成: ${state.key}');
-      } else {
-        AppLogger.w('HanimeMp4Range', 'MP4 后台缓存未完整填满: ${state.key}');
-      }
-    }
-  }
 
   Future<bool> _enqueueDownload(
     Future<bool> Function() action, {
@@ -725,13 +737,13 @@ class HanimeMp4RangeProxy {
   }
 
   void _scheduleAhead(_Mp4State state, int firstIndex) {
-    if (!_prefetchEnabled) return;
+    if (!_prefetchEnabled || _playbackPaused || _appBackgrounded) return;
     if (_foregroundKey != null && _foregroundKey != state.key) return;
     final current = state.playbackIndex;
     if (current != null && firstIndex != current + 1) return;
     for (
       var index = firstIndex;
-      index < firstIndex + prefetchConcurrency;
+      index < firstIndex + _lookaheadChunks;
       index++
     ) {
       final start = index * chunkSize;
@@ -748,6 +760,27 @@ class HanimeMp4RangeProxy {
             }),
       );
     }
+  }
+
+  void _notifyProgress(_Mp4State state) {
+    final cb = onProgressUpdate;
+    final total = state.totalLength;
+    if (cb == null || total == null || total <= 0) return;
+    final now = DateTime.now();
+    if (_lastProgressNotifiedAt != null &&
+        now.difference(_lastProgressNotifiedAt!) <
+            const Duration(milliseconds: 250)) {
+      return;
+    }
+    _lastProgressNotifiedAt = now;
+    var contiguous = state.playbackIndex ?? 0;
+    final totalChunks = (total + chunkSize - 1) ~/ chunkSize;
+    while (contiguous < totalChunks &&
+        state.cachedChunks.contains(contiguous)) {
+      contiguous++;
+    }
+    final cachedBytes = math.min(contiguous * chunkSize, total);
+    cb(state.videoId, (cachedBytes / total).clamp(0.0, 1.0));
   }
 
   Future<void> _pruneCache(_Mp4State state) {
@@ -1005,18 +1038,21 @@ class _ContentRange {
 class _Mp4State {
   _Mp4State({
     required this.key,
+    required this.videoId,
     required this.url,
     required this.referer,
     required this.directory,
   });
 
   final String key;
+  final String videoId;
   final String url;
   final String referer;
   final Directory directory;
   final Map<int, Future<bool>> inFlight = <int, Future<bool>>{};
   final Map<int, _ChunkTransfer> transfers = <int, _ChunkTransfer>{};
   final Set<int> prefetchQueued = <int>{};
+  final Set<int> cachedChunks = <int>{};
   final Set<int> readingChunks = <int>{};
   final Map<int, int> accessOrder = <int, int>{};
   int _accessCounter = 0;

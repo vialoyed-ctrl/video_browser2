@@ -2,33 +2,30 @@
 library;
 
 import 'package:flutter/material.dart';
+import '../pornhub/views/pornhub_more_page.dart';
+import '../../services/hanime1_auth_service.dart';
+import '../hanime1/views/hanime1_web_login_view.dart';
+import '../mine/mine_view.dart';
+import '../../shared/widgets/elastic_capsule_bar.dart';
 import 'package:get/get.dart';
 
 import '../../core/app_theme.dart';
 import '../../core/responsive_utils.dart';
 import '../../data/sources/site91_source.dart';
-import '../../data/sources/site91md_source.dart';
 import '../../data/sources/video_source.dart';
 import '../../routes/app_navigator.dart';
-import '../../services/download_service.dart';
 import '../../services/smart_preload_service.dart';
 import '../../shared/widgets/source_switcher_pill.dart';
 import '../../widgets/app_drawer.dart';
-import '../../widgets/app_toast.dart';
 import '../../widgets/domain_picker.dart';
 import '../../widgets/log_viewer_dialog.dart';
 import '../../widgets/site91md_domain_picker.dart';
 import '../downloads/downloads_view.dart';
-import '../feed/feed_view.dart';
 import '../hanime1/hanime1_controller.dart';
-import '../hanime1/views/hanime1_main_view.dart';
 import '../home/home_controller.dart';
-import '../home/home_view.dart';
-import '../mine/mine_view.dart';
 import '../pornhub/pornhub_controller.dart';
-import '../pornhub/views/pornhub_main_view.dart';
 import '../taiav/taiav_controller.dart';
-import '../taiav/views/taiav_main_view.dart';
+import 'continuous_pager.dart';
 import 'root_controller.dart';
 
 class RootView extends StatefulWidget {
@@ -87,6 +84,73 @@ class _RootViewState extends State<RootView> {
 
   Hanime1Controller _hanime1Ctrl() => Hanime1Controller.to;
 
+  Future<void> _openHanime1AccountMenu(BuildContext context) async {
+    final auth = Hanime1AuthService.to;
+    final ctrl = _hanime1Ctrl();
+    if (!auth.isLoggedIn.value) {
+      final ok = await Get.to<bool>(() => Hanime1WebLoginView(verifyPage: (html) => ctrl.loginFromBrowserAndRefresh(html)));
+      if (ok == true) {
+        await ctrl.loadUserProfile(force: true);
+        ctrl.switchTab(3);
+      }
+      return;
+    }
+    final profile = ctrl.userProfile.value;
+    final displayName = (profile?.displayName.isNotEmpty == true)
+        ? profile!.displayName
+        : (auth.username.value.isNotEmpty ? auth.username.value : "Hanime1 用戶");
+    final subId = (profile?.subStatsIdText.isNotEmpty == true)
+        ? profile!.subStatsIdText
+        : (auth.userId.value.isNotEmpty ? "@ ${auth.userId.value}" : "");
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            ListTile(
+              leading: const CircleAvatar(child: Icon(Icons.person_rounded)),
+              title: Text(displayName, style: const TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: subId.isNotEmpty ? Text(subId) : null,
+            ),
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.video_library_outlined),
+              title: const Text("我的 Hanime1"),
+              onTap: () { Navigator.pop(ctx); ctrl.switchTab(3); },
+            ),
+            ListTile(
+              leading: const Icon(Icons.swap_horiz_rounded),
+              title: const Text("重新登入 / 切换账号"),
+              onTap: () async {
+                Navigator.pop(ctx);
+                final ok = await Get.to<bool>(() => Hanime1WebLoginView(verifyPage: (html) => ctrl.loginFromBrowserAndRefresh(html)));
+                if (ok == true) await ctrl.loadUserProfile(force: true);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.folder_special_outlined),
+              title: const Text("本地我的（收藏与下载）"),
+              onTap: () { Navigator.pop(ctx); Get.to<void>(() => const MineView()); },
+            ),
+            ListTile(
+              leading: const Icon(Icons.logout_rounded, color: Colors.redAccent),
+              title: const Text("退出登入 Hanime1", style: TextStyle(color: Colors.redAccent)),
+              onTap: () async {
+                Navigator.pop(ctx);
+                await auth.logout();
+                ctrl.userProfile.value = null;
+                ctrl.userTabPages.clear();
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+
   PornHubController _pornHubCtrl() => PornHubController.to;
 
   TaiavController _taiavCtrl() => Get.isRegistered<TaiavController>()
@@ -111,7 +175,6 @@ class _RootViewState extends State<RootView> {
             () => SourceSwitcherPill(
               platforms: AppPlatform.values,
               activePlatform: rootCtrl.platform.value,
-              pageController: rootCtrl.pageController,
               onSelected: rootCtrl.switchTo,
             ),
           ),
@@ -126,15 +189,7 @@ class _RootViewState extends State<RootView> {
               }
               return false;
             },
-            child: PageView.builder(
-              controller: rootCtrl.pageController,
-              physics: const ClampingScrollPhysics(),
-              itemCount: AppPlatform.values.length,
-              onPageChanged: rootCtrl.onPageChanged,
-              itemBuilder: (ctx, idx) => _KeepAlivePage(
-                child: _buildPlatformPage(AppPlatform.values[idx], rootCtrl),
-              ),
-            ),
+            child: ContinuousFeedHost(rootCtrl: rootCtrl),
           ),
         ),
       ],
@@ -165,35 +220,6 @@ class _RootViewState extends State<RootView> {
     );
   }
 
-  Widget _buildPlatformPage(AppPlatform slot, RootController rootCtrl) {
-    return switch (slot) {
-      AppPlatform.site91 => Obx(
-        () => IndexedStack(
-          index: rootCtrl.currentIndex.value.clamp(0, 2),
-          children: const [
-            HomeView(controllerTag: 'site91', embedded: true),
-            FeedView(),
-            MineView(),
-          ],
-        ),
-      ),
-      AppPlatform.site91md => Obx(
-        () => IndexedStack(
-          index: rootCtrl.currentIndex.value.clamp(0, 1),
-          children: const [
-            HomeView(controllerTag: 'site91md', embedded: true),
-            MineView(),
-          ],
-        ),
-      ),
-      AppPlatform.hanime1 => Hanime1MainView(
-        onSwitchTo91: rootCtrl.switchTo91,
-        embedded: true,
-      ),
-      AppPlatform.pornHub => const PornHubMainView(embedded: true),
-      AppPlatform.taiav => const TaiavMainView(embedded: true),
-    };
-  }
 
   PreferredSizeWidget _buildAppBar(
     BuildContext context,
@@ -299,136 +325,138 @@ class _RootViewState extends State<RootView> {
   }
 
   List<Widget> _buildAppBarActions(BuildContext context, AppPlatform platform) {
+    final scheme = Theme.of(context).colorScheme;
     final searchAction = IconButton(
       tooltip: '搜索视频',
       icon: const Icon(Icons.search_rounded),
-      onPressed: () => AppNavigator.toSearch(),
+      onPressed: () {
+        if (platform == AppPlatform.taiav) {
+          _taiavCtrl().search('');
+        } else {
+          AppNavigator.toSearch();
+        }
+      },
     );
 
-    return switch (platform) {
-      AppPlatform.site91 || AppPlatform.site91md => [
-        searchAction,
-        IconButton(
-          tooltip: '下载管理',
-          onPressed: () => Get.to<void>(() => const DownloadsView()),
-          icon: Obx(() {
-            final active = Get.find<DownloadService>().activeTaskCount.value;
-            return Badge(
-              isLabelVisible: active > 0,
-              label: Text('$active'),
-              child: const Icon(Icons.download_for_offline_outlined),
-            );
-          }),
+    final userAction = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: IconButton(
+        tooltip: '我的',
+        onPressed: () {
+          if (platform == AppPlatform.hanime1) {
+            _openHanime1AccountMenu(context);
+          } else if (platform == AppPlatform.pornHub) {
+            _pornHubCtrl().switchTab(3);
+          } else {
+            Get.to<void>(() => const MineView());
+          }
+        },
+        icon: CircleAvatar(
+          radius: 14,
+          backgroundColor: scheme.primaryContainer,
+          child: Icon(
+            Icons.person_rounded,
+            size: 17,
+            color: scheme.onPrimaryContainer,
+          ),
         ),
-        _build91MoreMenu(context, platform),
-      ],
-      AppPlatform.hanime1 => [
-        searchAction,
-        IconButton(
-          tooltip: '投屏',
-          icon: const Icon(Icons.cast_rounded),
-          onPressed: () => AppToast.show('请在视频播放页使用投屏'),
-        ),
-        IconButton(
-          tooltip: '我的 Hanime1',
-          icon: const Icon(Icons.account_circle_outlined),
-          onPressed: () => _hanime1Ctrl().switchTab(3),
-        ),
-      ],
-      AppPlatform.pornHub => [
-        searchAction,
-        PopupMenuButton<String>(
-          tooltip: '更多操作',
-          icon: const Icon(Icons.more_vert_rounded),
-          onSelected: (value) {
-            switch (value) {
-              case 'downloads':
-                Get.to<void>(() => const DownloadsView());
-              case 'logs':
-                LogViewerDialog.show(context);
-            }
-          },
-          itemBuilder: (_) => const [
-            PopupMenuItem(
-              value: 'downloads',
-              child: ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(Icons.download_for_offline_outlined, size: 20),
-                title: Text('下载管理'),
-              ),
-            ),
-            PopupMenuItem(
-              value: 'logs',
-              child: ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(Icons.terminal_rounded, size: 20),
-                title: Text('运行日志'),
-              ),
-            ),
-          ],
-        ),
-      ],
-      AppPlatform.taiav => [
-        searchAction,
-        IconButton(
-          tooltip: '随机推荐',
-          icon: const Icon(Icons.casino_outlined),
-          onPressed: () => Get.toNamed<void>('/random'),
-        ),
-        IconButton(
-          tooltip: '我的',
-          icon: const Icon(Icons.account_circle_outlined),
-          onPressed: () => _taiavCtrl().switchTab(2),
-        ),
-      ],
-    };
-  }
+      ),
+    );
 
-  Widget _build91MoreMenu(BuildContext context, AppPlatform platform) {
-    final homeCtrl = _homeCtrl(platform.id);
-    final source = homeCtrl?.source ?? SourceRegistry.byId(platform.id);
-    final hasDomainPicker =
-        source is Site91Source || source is Site91MdSource;
-
-    return PopupMenuButton<String>(
-      tooltip: '更多操作',
+    final moreAction = PopupMenuButton<String>(
+      tooltip: '更多',
       icon: const Icon(Icons.more_vert_rounded),
-      onSelected: (value) async {
+      onSelected: (value) {
         switch (value) {
-          case 'refresh':
-            homeCtrl?.loadFirstPage();
+          case 'downloads':
+            Get.to<void>(() => const DownloadsView());
           case 'domain':
-            if (source is Site91Source) {
-              await showDomainPicker(context);
-              if (mounted) homeCtrl?.loadFirstPage();
-            } else if (source is Site91MdSource) {
-              await showSite91MdDomainPicker(context);
-              if (mounted) homeCtrl?.loadFirstPage();
+            if (platform == AppPlatform.site91md) {
+              showSite91MdDomainPicker(context);
+            } else {
+              showDomainPicker(context);
             }
+          case 'ph_cats':
+            Get.to<void>(() => const PornHubMorePage(initialIndex: 0));
+          case 'ph_lists':
+            Get.to<void>(() => const PornHubMorePage(initialIndex: 1));
+          case 'ph_stars':
+            Get.to<void>(() => const PornHubMorePage(initialIndex: 2));
+          case 'h1_preview':
+            AppNavigator.toSearch(category: '新番預告');
+          case 'taiav_random':
+            Get.toNamed<void>('/random');
           case 'logs':
             LogViewerDialog.show(context);
         }
       },
-      itemBuilder: (_) => [
+      itemBuilder: (_) => <PopupMenuEntry<String>>[
         const PopupMenuItem(
-          value: 'refresh',
+          value: 'downloads',
           child: ListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
-            leading: Icon(Icons.refresh_rounded, size: 20),
-            title: Text('刷新列表'),
+            leading: Icon(Icons.download_for_offline_outlined, size: 20),
+            title: Text('下载管理'),
           ),
         ),
-        if (hasDomainPicker)
+        if (platform == AppPlatform.site91 || platform == AppPlatform.site91md)
           const PopupMenuItem(
             value: 'domain',
             child: ListTile(
               dense: true,
               contentPadding: EdgeInsets.zero,
-              leading: Icon(Icons.language_rounded, size: 20),
-              title: Text('切换内容域名'),
+              leading: Icon(Icons.dns_outlined, size: 20),
+              title: Text('切换线路/域名'),
+            ),
+          ),
+        if (platform == AppPlatform.hanime1)
+          const PopupMenuItem(
+            value: 'h1_preview',
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.upcoming_outlined, size: 20),
+              title: Text('新番預告'),
+            ),
+          ),
+        if (platform == AppPlatform.pornHub) ...const [
+          PopupMenuItem(
+            value: 'ph_cats',
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.category_outlined, size: 20),
+              title: Text('全部分类'),
+            ),
+          ),
+          PopupMenuItem(
+            value: 'ph_lists',
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.playlist_play_rounded, size: 20),
+              title: Text('热门片单'),
+            ),
+          ),
+          PopupMenuItem(
+            value: 'ph_stars',
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.star_outline_rounded, size: 20),
+              title: Text('人气明星'),
+            ),
+          ),
+        ],
+        if (platform == AppPlatform.taiav)
+          const PopupMenuItem(
+            value: 'taiav_random',
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.casino_outlined, size: 20),
+              title: Text('试试手气'),
             ),
           ),
         const PopupMenuItem(
@@ -442,46 +470,26 @@ class _RootViewState extends State<RootView> {
         ),
       ],
     );
+
+    return <Widget>[searchAction, userAction, moreAction];
   }
+
+
 
   _PlatformNavConfig _resolveNavConfig(RootController rootCtrl) {
     return switch (rootCtrl.platform.value) {
       AppPlatform.site91 => _PlatformNavConfig(
-        selectedIndex: rootCtrl.currentIndex.value,
-        onSelected: rootCtrl.switchTab,
+        selectedIndex: rootCtrl.site91TabIndex.value.clamp(0, 1),
+        onSelected: rootCtrl.switchSite91Tab,
         items: const [
-          _NavTabItem(
-            icon: Icons.video_library_outlined,
-            selectedIcon: Icons.video_library,
-            label: '浏览',
-          ),
-          _NavTabItem(
-            icon: Icons.dynamic_feed_outlined,
-            selectedIcon: Icons.dynamic_feed,
-            label: '动态',
-          ),
-          _NavTabItem(
-            icon: Icons.person_outline,
-            selectedIcon: Icons.person,
-            label: '我的',
-          ),
+          _NavTabItem(icon: Icons.explore_outlined, selectedIcon: Icons.explore_rounded, label: '浏览'),
+          _NavTabItem(icon: Icons.subscriptions_outlined, selectedIcon: Icons.subscriptions_rounded, label: '动态'),
         ],
       ),
       AppPlatform.site91md => _PlatformNavConfig(
-        selectedIndex: rootCtrl.currentIndex.value,
-        onSelected: rootCtrl.switchTab,
-        items: const [
-          _NavTabItem(
-            icon: Icons.video_library_outlined,
-            selectedIcon: Icons.video_library,
-            label: '浏览',
-          ),
-          _NavTabItem(
-            icon: Icons.person_outline,
-            selectedIcon: Icons.person,
-            label: '我的',
-          ),
-        ],
+        selectedIndex: 0,
+        onSelected: rootCtrl.switchSite91MdTab,
+        items: const <_NavTabItem>[],
       ),
       AppPlatform.hanime1 => () {
         final ctrl = _hanime1Ctrl();
@@ -489,26 +497,10 @@ class _RootViewState extends State<RootView> {
           selectedIndex: ctrl.currentTabIndex.value,
           onSelected: ctrl.switchTab,
           items: const [
-            _NavTabItem(
-              icon: Icons.home_outlined,
-              selectedIcon: Icons.home_rounded,
-              label: '主页',
-            ),
-            _NavTabItem(
-              icon: Icons.local_fire_department_outlined,
-              selectedIcon: Icons.local_fire_department_rounded,
-              label: '本日排行',
-            ),
-            _NavTabItem(
-              icon: Icons.subscriptions_outlined,
-              selectedIcon: Icons.subscriptions_rounded,
-              label: '订阅',
-            ),
-            _NavTabItem(
-              icon: Icons.person_outline_rounded,
-              selectedIcon: Icons.person_rounded,
-              label: '我的',
-            ),
+            _NavTabItem(icon: Icons.home_outlined, selectedIcon: Icons.home_rounded, label: '主页'),
+            _NavTabItem(icon: Icons.ondemand_video_outlined, selectedIcon: Icons.ondemand_video_rounded, label: '本日排行'),
+            _NavTabItem(icon: Icons.video_library_outlined, selectedIcon: Icons.video_library_rounded, label: '订阅'),
+            _NavTabItem(icon: Icons.person_outline_rounded, selectedIcon: Icons.person_rounded, label: '我的'),
           ],
         );
       }(),
@@ -518,55 +510,22 @@ class _RootViewState extends State<RootView> {
           selectedIndex: ctrl.currentTabIndex.value,
           onSelected: ctrl.switchTab,
           items: const [
-            _NavTabItem(
-              icon: Icons.home_outlined,
-              selectedIcon: Icons.home_rounded,
-              label: '主页',
-            ),
-            _NavTabItem(
-              icon: Icons.category_outlined,
-              selectedIcon: Icons.category_rounded,
-              label: '分类',
-            ),
-            _NavTabItem(
-              icon: Icons.subscriptions_outlined,
-              selectedIcon: Icons.subscriptions_rounded,
-              label: '订阅',
-            ),
-            _NavTabItem(
-              icon: Icons.person_outline_rounded,
-              selectedIcon: Icons.person_rounded,
-              label: '我的',
-            ),
+            _NavTabItem(icon: Icons.home_outlined, selectedIcon: Icons.home_rounded, label: '主页'),
+            _NavTabItem(icon: Icons.category_outlined, selectedIcon: Icons.category_rounded, label: '分类'),
+            _NavTabItem(icon: Icons.subscriptions_outlined, selectedIcon: Icons.subscriptions_rounded, label: '订阅'),
+            _NavTabItem(icon: Icons.person_outline_rounded, selectedIcon: Icons.person_rounded, label: '我的'),
           ],
         );
       }(),
       AppPlatform.taiav => () {
         final ctrl = _taiavCtrl();
         return _PlatformNavConfig(
-          selectedIndex: ctrl.currentTabIndex.value,
+          selectedIndex: ctrl.currentTabIndex.value.clamp(0, 2),
           onSelected: ctrl.switchTab,
           items: const [
-            _NavTabItem(
-              icon: Icons.home_outlined,
-              selectedIcon: Icons.home_rounded,
-              label: '首页',
-            ),
-            _NavTabItem(
-              icon: Icons.local_fire_department_outlined,
-              selectedIcon: Icons.local_fire_department_rounded,
-              label: '热门',
-            ),
-            _NavTabItem(
-              icon: Icons.explore_outlined,
-              selectedIcon: Icons.explore_rounded,
-              label: '发现',
-            ),
-            _NavTabItem(
-              icon: Icons.person_outline_rounded,
-              selectedIcon: Icons.person_rounded,
-              label: '我的',
-            ),
+            _NavTabItem(icon: Icons.home_outlined, selectedIcon: Icons.home_rounded, label: '首页'),
+            _NavTabItem(icon: Icons.local_fire_department_outlined, selectedIcon: Icons.local_fire_department_rounded, label: '热门'),
+            _NavTabItem(icon: Icons.explore_outlined, selectedIcon: Icons.explore_rounded, label: '发现'),
           ],
         );
       }(),
@@ -575,19 +534,29 @@ class _RootViewState extends State<RootView> {
 
   Widget _buildBottomNavigationBar(RootController rootCtrl) {
     final config = _resolveNavConfig(rootCtrl);
+    if (config.items.isEmpty) return const SizedBox.shrink();
     final selected = config.selectedIndex.clamp(0, config.items.length - 1);
 
-    return NavigationBar(
-      selectedIndex: selected,
-      onDestinationSelected: config.onSelected,
-      destinations: [
-        for (final item in config.items)
-          NavigationDestination(
-            icon: Icon(item.icon),
-            selectedIcon: Icon(item.selectedIcon),
-            label: item.label,
-          ),
-      ],
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
+        child: ElasticCapsuleBar(
+          height: 60,
+          isBottomBar: true,
+          enableDrag: true,
+          selectedIndex: selected,
+          onSelected: config.onSelected,
+          items: [
+            for (final item in config.items)
+              ElasticCapsuleItem(
+                label: item.label,
+                icon: item.icon,
+                selectedIcon: item.selectedIcon,
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -657,25 +626,4 @@ class _PlatformNavConfig {
   final int selectedIndex;
   final ValueChanged<int> onSelected;
   final List<_NavTabItem> items;
-}
-
-class _KeepAlivePage extends StatefulWidget {
-  const _KeepAlivePage({required this.child});
-
-  final Widget child;
-
-  @override
-  State<_KeepAlivePage> createState() => _KeepAlivePageState();
-}
-
-class _KeepAlivePageState extends State<_KeepAlivePage>
-    with AutomaticKeepAliveClientMixin {
-  @override
-  bool get wantKeepAlive => true;
-
-  @override
-  Widget build(BuildContext context) {
-    super.build(context);
-    return widget.child;
-  }
 }

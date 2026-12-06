@@ -134,7 +134,7 @@ void main() {
       final source = HanimeFixture();
       final controller = Hanime1Controller(source);
       addTearDown(controller.onClose);
-      final first = controller.loadRanking('本日排行');
+      final first = controller.loadRanking('本日排行', forceRefresh: true);
       source.ranks.last.complete(page(['a', 'a'], 3));
       await first;
       final next = controller.loadMoreRanking();
@@ -156,8 +156,8 @@ void main() {
       final source = HanimeFixture();
       final controller = Hanime1Controller(source);
       addTearDown(controller.onClose);
-      final old = controller.loadRanking('本日排行');
-      final fresh = controller.loadRanking('本週排行');
+      final old = controller.loadRanking('本日排行', forceRefresh: true);
+      final fresh = controller.loadRanking('本週排行', forceRefresh: true);
       source.ranks.first.completeError(StateError('old failure'));
       await old;
       expect(controller.isLoadingRanking.value, true);
@@ -174,7 +174,7 @@ void main() {
       final source = HanimeFixture();
       final controller = Hanime1Controller(source);
       addTearDown(controller.onClose);
-      final first = controller.loadRanking('本日排行');
+      final first = controller.loadRanking('本日排行', forceRefresh: true);
       source.ranks.last.complete(page(['a'], 1));
       await first;
       final failed = controller.loadMoreRanking();
@@ -272,7 +272,7 @@ void main() {
   test('Hanime close invalidates both independent lists', () async {
     final source = HanimeFixture();
     final controller = Hanime1Controller(source);
-    final rank = controller.loadRanking('本日排行');
+    final rank = controller.loadRanking('本日排行', forceRefresh: true);
     final subscription = controller.loadSubscriptions();
     controller.onClose();
     source.ranks.last.complete(page(['late'], 7));

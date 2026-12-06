@@ -5,14 +5,15 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:get/get.dart';
+import 'dart:async';
 
 import '../../../data/models/pornhub_models.dart';
 import '../../../data/models/video_item.dart';
 import '../../../data/sources/pornhub_source.dart';
 import '../../../data/sources/video_source.dart';
 import '../../../widgets/app_toast.dart';
-import '../pornhub_controller.dart';
 import '../pornhub_creator_controller.dart';
+import '../pornhub_controller.dart';
 import '../widgets/pornhub_actions.dart';
 import '../widgets/pornhub_video_grid.dart';
 
@@ -28,6 +29,7 @@ class _PornHubCreatorPageState extends State<PornHubCreatorPage> {
   final _scroll = ScrollController();
   late final PornHubCreatorController _controller;
   bool _subBusy = false;
+  bool? _subscriptionState;
   List<VideoItem> _resultSnapshot = const [];
   int? _resultPage, _resultGeneration;
   bool? _resultClips;
@@ -40,6 +42,9 @@ class _PornHubCreatorPageState extends State<PornHubCreatorPage> {
   String? get _error => _controller.error;
   String? get _profileError => _controller.profileError;
   int get _page => _controller.nextPage;
+  String? get _sitePath => _clips
+      ? PornHubSource.clipsPathOf(widget.path)
+      : PornHubSource.creatorVideoCandidates(widget.path).firstOrNull;
   void _onChanged() {
     if (!mounted) return;
     setState(() {
@@ -84,21 +89,39 @@ class _PornHubCreatorPageState extends State<PornHubCreatorPage> {
   Future<void> _loadProfile() => _controller.loadProfile();
 
   Future<void> _subscribe() async {
-    final profile = _profile;
-    if (profile == null || _subBusy) return;
-    setState(() => _subBusy = true);
-    final result = await _source.setCreatorSubscription(
-      profile.isSubscribed ? profile.unsubscribeUrl : profile.subscribeUrl,
-    );
-    if (!mounted) return;
-    AppToast.show(result.message);
-    if (result.ok) {
-      await _loadProfile();
-      if (Get.isRegistered<PornHubController>()) {
-        await PornHubController.to.loadSubscriptions();
-      }
+    if (_profile == null || _subBusy) return;
+    if (!_source.isLoggedIn) {
+      AppToast.show('请先登录 PornHub');
+      return;
     }
-    if (mounted) setState(() => _subBusy = false);
+    final account = _source.accountStamp;
+    setState(() => _subBusy = true);
+    try {
+      final profile = await _source.fetchAccountCreatorProfile(widget.path);
+      if (!mounted || account != _source.accountStamp) return;
+      final action = profile.isSubscribed ? profile.unsubscribeUrl : profile.subscribeUrl;
+      final result = await _source.setCreatorSubscription(action);
+      if (!mounted || account != _source.accountStamp) return;
+      if (result.ok) {
+        setState(() => _subscriptionState = !profile.isSubscribed);
+        if (Get.isRegistered<PornHubController>()) {
+          final subscriptions = PornHubController.to.subscriptions;
+          subscriptions.removeWhere((item) => item.path == profile.path);
+          if (!profile.isSubscribed) {
+            subscriptions.add(PornHubSubscription(
+              name: profile.name.isNotEmpty ? profile.name : widget.name,
+              path: profile.path,
+              avatarUrl: profile.avatarUrl,
+            ));
+          }
+        }
+      }
+      AppToast.show(result.message);
+    } catch (_) {
+      if (mounted) AppToast.show('获取订阅状态失败，请重试');
+    } finally {
+      if (mounted) setState(() => _subBusy = false);
+    }
   }
 
   Future<void> _load({required bool reset, int? targetPage}) =>
@@ -119,6 +142,7 @@ class _PornHubCreatorPageState extends State<PornHubCreatorPage> {
       isLoadingMore: _loading,
       hasMore: _hasMore,
       errorText: _error,
+      sitePath: _sitePath,
       isEmpty: _items.isEmpty,
       emptyHint: _clips ? '暂无切片' : '暂无视频',
       onLoadMore: () => _load(reset: false),
@@ -172,15 +196,9 @@ class _PornHubCreatorPageState extends State<PornHubCreatorPage> {
                     width: 64,
                     height: 64,
                     child: profile?.avatarUrl != null
-                        ? CachedNetworkImage(
-                            imageUrl: profile!.avatarUrl!,
-                            fit: BoxFit.cover,
-                            httpHeaders: const {
+                        ? CachedNetworkImage(key: ValueKey(profile!.avatarUrl!), imageUrl: profile.avatarUrl!, memCacheWidth: 192, fit: BoxFit.cover, httpHeaders: const {
                               'Referer': 'https://cn.pornhub.com/',
-                            },
-                            errorWidget: (_, _, _) =>
-                                const Icon(Icons.person, size: 40),
-                          )
+                            }, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black))
                         : const Icon(Icons.person, size: 40),
                   ),
                 ),
@@ -210,9 +228,11 @@ class _PornHubCreatorPageState extends State<PornHubCreatorPage> {
                   child: Text(
                     _subBusy
                         ? '处理中'
-                        : profile?.isSubscribed == true
+                        : _subscriptionState == true
                         ? '已订阅'
-                        : '订阅',
+                        : _subscriptionState == false
+                        ? '订阅'
+                        : '订阅管理',
                   ),
                 ),
               ],
@@ -266,7 +286,11 @@ class _PornHubCreatorPageState extends State<PornHubCreatorPage> {
                     SliverFillRemaining(
                       child: PornHubErrorBlock(
                         message: _error!,
-                        onRetry: () => _load(reset: true),
+                        sitePath: _sitePath,
+                        onRetry: () {
+                          _loadProfile();
+                          _load(reset: true);
+                        },
                       ),
                     )
                   else ...[

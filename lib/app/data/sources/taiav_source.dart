@@ -163,8 +163,22 @@ class TaiAvSource implements VideoSource {
   );
   final Map<String, _CachedDetailEntry> _detailCache =
       <String, _CachedDetailEntry>{};
+  final Map<String, Future<VideoDetail?>> _detailEnrichmentJobs =
+      <String, Future<VideoDetail?>>{};
   final Map<String, List<VideoItem>> _episodesCache =
       <String, List<VideoItem>>{};
+
+  /// 等待快速起播后的后台 HTML 详情解析完成（返回含相关推荐的完整详情）。
+  Future<VideoDetail?> waitForDetailEnrichment(String videoIdOrUrl) async {
+    final cleanId = _extractHexId(videoIdOrUrl);
+    final job = _detailEnrichmentJobs[cleanId];
+    if (job != null) return job;
+    final cached = _detailCache[cleanId];
+    if (cached != null && cached.detail.relatedVideos.isNotEmpty) {
+      return cached.detail;
+    }
+    return null;
+  }
 
   static bool _shouldPersistPath(String path) {
     if (path.contains('/random') ||
@@ -190,9 +204,9 @@ class TaiAvSource implements VideoSource {
     final dio = Dio(
       BaseOptions(
         baseUrl: baseUrl,
-        connectTimeout: const Duration(seconds: 15),
-        receiveTimeout: const Duration(seconds: 20),
-        sendTimeout: const Duration(seconds: 15),
+        connectTimeout: const Duration(seconds: 8),
+        receiveTimeout: const Duration(seconds: 15),
+        sendTimeout: const Duration(seconds: 8),
         responseType: ResponseType.plain,
         followRedirects: true,
         maxRedirects: 5,
@@ -414,54 +428,72 @@ class TaiAvSource implements VideoSource {
     final initialBase = _activeBaseUrl;
     final refererUrl = _resolveAbsoluteUrl(detailPath, initialBase);
 
-    final results = await Future.wait<dynamic>(<Future<dynamic>>[
-      _getHtml(detailPath, referer: '$initialBase/', forceRefresh: forceRefresh),
-      _fetchMovieStream(
-        cleanId: cleanId,
-        referer: refererUrl,
-        forceRefresh: forceRefresh,
-      ),
-    ]);
-
-    final detailHtml = results[0] as String;
-    final hlsUrl = results[1] as String;
-    final currentBase = _activeBaseUrl;
-
-    final combined = await _runParseTaiAvDetailAndEpisodesHtml(
-      detailHtml,
-      cleanId,
-      currentBase,
-    );
-    final parsed = combined.detail;
-    final episodes = combined.episodes;
-    if (episodes.length > 1) {
-      _episodesCache[cleanId] = episodes;
-    }
-
-    final mergedVideo = parsed.video.copyWith(
-      id: cleanId,
-      hlsUrl: hlsUrl,
-      detailUrl: refererUrl,
-    );
-
-    final variants = hlsUrl.isNotEmpty
-        ? <VideoVariant>[VideoVariant(label: '1280p', url: hlsUrl)]
-        : const <VideoVariant>[];
-
-    final detail = VideoDetail(
-      video: mergedVideo,
-      variants: variants,
-      relatedVideos: parsed.relatedVideos,
+    // 并发启动详情页 HTML 与轻接口拉流，但只等待轻接口 hlsUrl，拿到立刻起播
+    final htmlFuture = _getHtml(detailPath, referer: '$initialBase/', forceRefresh: forceRefresh)
+        .timeout(const Duration(seconds: 6), onTimeout: () => '');
+    // The stream request can fail before the independently started page request.
+    unawaited(htmlFuture.then<void>((_) {}, onError: (Object error, StackTrace stackTrace) {}));
+    final hlsUrl = await _fetchMovieStream(
+      cleanId: cleanId,
+      referer: refererUrl,
+      forceRefresh: forceRefresh,
     );
 
     if (hlsUrl.isNotEmpty) {
-      _detailCache[cleanId] = _CachedDetailEntry(
-        detail: detail,
-        cachedAt: DateTime.now(),
+      final quickDetail = VideoDetail(
+        video: VideoItem(
+          id: cleanId,
+          title: '',
+          author: '',
+          hlsUrl: hlsUrl,
+          detailUrl: refererUrl,
+        ),
+        variants: <VideoVariant>[VideoVariant(label: '1280p', url: hlsUrl)],
       );
+      final quickEntry = _CachedDetailEntry(detail: quickDetail, cachedAt: DateTime.now());
+      _detailCache[cleanId] = quickEntry;
+      late final Future<VideoDetail?> enrichmentJob;
+      enrichmentJob = () async {
+        try {
+          final detailHtml = await htmlFuture;
+          if (detailHtml.isEmpty) return null;
+          final combined = await _runParseTaiAvDetailAndEpisodesHtml(detailHtml, cleanId, _activeBaseUrl);
+          if (!identical(_detailCache[cleanId], quickEntry)) return null;
+          if (combined.episodes.length > 1) {
+            _episodesCache[cleanId] = combined.episodes;
+          }
+          final full = VideoDetail(
+            video: combined.detail.video.copyWith(id: cleanId, hlsUrl: hlsUrl, detailUrl: refererUrl),
+            variants: <VideoVariant>[VideoVariant(label: '1280p', url: hlsUrl)],
+            relatedVideos: combined.detail.relatedVideos,
+          );
+          _detailCache[cleanId] = _CachedDetailEntry(detail: full, cachedAt: DateTime.now());
+          return full;
+        } catch (_) {
+          return null;
+        } finally {
+          if (identical(_detailEnrichmentJobs[cleanId], enrichmentJob)) {
+            _detailEnrichmentJobs.remove(cleanId);
+          }
+        }
+      }();
+      _detailEnrichmentJobs[cleanId] = enrichmentJob;
+      unawaited(enrichmentJob);
+      return quickDetail;
     }
 
-    return detail;
+    final detailHtml = await htmlFuture;
+    final currentBase = _activeBaseUrl;
+    final combined = await _runParseTaiAvDetailAndEpisodesHtml(detailHtml, cleanId, currentBase);
+    final parsed = combined.detail;
+    if (combined.episodes.length > 1) {
+      _episodesCache[cleanId] = combined.episodes;
+    }
+    return VideoDetail(
+      video: parsed.video.copyWith(id: cleanId, hlsUrl: hlsUrl, detailUrl: refererUrl),
+      variants: const <VideoVariant>[],
+      relatedVideos: parsed.relatedVideos,
+    );
   }
 
   @override
@@ -622,9 +654,14 @@ class TaiAvSource implements VideoSource {
       return _resolveAbsoluteUrl(rawM3u8, _activeBaseUrl);
     }();
 
-    _inFlightRequests[dedupKey] = future;
-    future.whenComplete(() => _inFlightRequests.remove(dedupKey));
-    return future;
+    late final Future<String> trackedFuture;
+    trackedFuture = future.whenComplete(() {
+      if (identical(_inFlightRequests[dedupKey], trackedFuture)) {
+        _inFlightRequests.remove(dedupKey);
+      }
+    });
+    _inFlightRequests[dedupKey] = trackedFuture;
+    return trackedFuture;
   }
 
   void _throwIfBlockedOrError({

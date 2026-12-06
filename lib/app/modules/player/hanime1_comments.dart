@@ -501,22 +501,8 @@ class _Hanime1CommentsSliverState extends State<Hanime1CommentsSliver> {
       width: size,
       height: size,
       child: ClipOval(
-        child: CachedNetworkImage(
-          imageUrl: url,
-          fit: BoxFit.cover,
-          // 头像最大显示 40dp，取 120 足够，避免按原图解码。
-          memCacheWidth: 120,
-          httpHeaders: const {'Referer': 'https://hanime1.me/'},
-          placeholder: (_, _) => Container(color: context.cImagePlaceholder),
-          errorWidget: (_, _, _) => Container(
-            color: context.cSurfaceAlt,
-            child: Icon(
-              Icons.person,
-              size: size * 0.55,
-              color: context.cTextSub,
-            ),
-          ),
-        ),
+        child: CachedNetworkImage(key: ValueKey(url), imageUrl: url, fit: BoxFit.cover, // 头像最大显示 40dp，取 120 足够，避免按原图解码。
+          memCacheWidth: 120, httpHeaders: const {'Referer': 'https://hanime1.me/'}, fadeInDuration: const Duration(milliseconds: 280), fadeInCurve: Curves.easeOut, fadeOutDuration: Duration.zero, placeholder: (_, _) => const ColoredBox(color: Colors.black), errorWidget: (_, _, _) => const ColoredBox(color: Colors.black)),
       ),
     );
   }
