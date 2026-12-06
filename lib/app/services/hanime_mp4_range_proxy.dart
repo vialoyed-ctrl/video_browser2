@@ -47,11 +47,11 @@ class HanimeMp4RangeProxy {
     ),
   );
 
+  bool _pornhubInterceptorAdded = false;
   HttpServer? _server;
   Directory? _cacheRoot;
   Future<void>? _initTask;
   bool _prefetchEnabled = true;
-  bool _playbackPaused = false;
   bool _appBackgrounded = false;
   DateTime? _lastProgressNotifiedAt;
   final Map<String, _Mp4State> _states = <String, _Mp4State>{};
@@ -79,6 +79,17 @@ class HanimeMp4RangeProxy {
 
   Future<void> _initInternal(Directory? cacheDirectory) async {
     _closing = false;
+    if (!_pornhubInterceptorAdded) {
+      _pornhubInterceptorAdded = true;
+      _dio.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
+        final host = options.uri.host.toLowerCase();
+        if (host.contains('phncdn') || host.contains('pornhub')) {
+          options.headers['Referer'] = 'https://cn.pornhub.com/';
+          options.headers['Cookie'] ??= 'age_verified=1; platform=pc';
+        }
+        handler.next(options);
+      }));
+    }
     try {
       if (cacheDirectory != null) {
         _cacheRoot = cacheDirectory;
@@ -147,16 +158,7 @@ class HanimeMp4RangeProxy {
   }
 
   void setPlaybackPaused(bool paused) {
-    if (_playbackPaused == paused) return;
-    _playbackPaused = paused;
-    if (paused) {
-      _cancelBackgroundPrefetches('playback paused');
-    } else if (!_appBackgrounded && _prefetchEnabled) {
-      final fg = _foregroundKey == null ? null : _states[_foregroundKey];
-      if (fg != null && fg.playbackIndex != null) {
-        _scheduleAhead(fg, fg.playbackIndex! + 1);
-      }
-    }
+    // Scrubbing pauses the player temporarily; keep the full cache running.
   }
 
   void setAppBackgrounded(bool backgrounded) {
@@ -164,7 +166,7 @@ class HanimeMp4RangeProxy {
     _appBackgrounded = backgrounded;
     if (backgrounded) {
       _cancelBackgroundPrefetches('app backgrounded');
-    } else if (!_playbackPaused && _prefetchEnabled) {
+    } else if (_prefetchEnabled) {
       final fg = _foregroundKey == null ? null : _states[_foregroundKey];
       if (fg != null && fg.playbackIndex != null) {
         _scheduleAhead(fg, fg.playbackIndex! + 1);
@@ -216,9 +218,9 @@ class HanimeMp4RangeProxy {
       0,
       chunkCount - 1,
     );
-    _prioritizeWindow(state, targetChunk, cancelSameVideoOutOfWindow: true);
+    _prioritizeWindow(state, targetChunk);
     unawaited(_ensureChunk(state, targetChunk, prefetch: false).catchError((_) => false));
-    if (_prefetchEnabled && !_playbackPaused && !_appBackgrounded) {
+    if (_prefetchEnabled && !_appBackgrounded) {
       _scheduleAhead(state, targetChunk + 1);
     }
   }
@@ -267,10 +269,12 @@ class HanimeMp4RangeProxy {
     if (port == 0) return false;
     try {
       final state = await _stateFor(videoId, url, referer);
-      _prioritizeWindow(state, 0);
+      // Warming the next video must not replace the currently playing video's
+      // full-cache task or cancel its in-flight downloads.
+      if (!firstChunkOnly) _prioritizeWindow(state, 0);
       final ready = await _ensureChunk(state, 0, prefetch: firstChunkOnly);
       if (!ready) return false;
-      if (!firstChunkOnly && !_playbackPaused && !_appBackgrounded) {
+      if (!firstChunkOnly && !_appBackgrounded) {
         state.playbackIndex = 0;
         _scheduleAhead(state, 1);
       }
@@ -433,7 +437,7 @@ class HanimeMp4RangeProxy {
       }
       await request.response.close();
       unawaited(_pruneCache(state));
-      if (_prefetchEnabled && !_playbackPaused && !_appBackgrounded) {
+      if (_prefetchEnabled && !_appBackgrounded) {
         _scheduleAhead(state, lastIndex + 1);
       }
     } catch (error) {
@@ -487,11 +491,7 @@ class HanimeMp4RangeProxy {
     return task;
   }
 
-  void _prioritizeWindow(
-    _Mp4State state,
-    int firstIndex, {
-    bool cancelSameVideoOutOfWindow = false,
-  }) {
+  void _prioritizeWindow(_Mp4State state, int firstIndex) {
     final previousKey = _foregroundKey;
     if (previousKey != state.key) {
       final previousState = previousKey == null ? null : _states[previousKey];
@@ -510,28 +510,6 @@ class HanimeMp4RangeProxy {
         if (queued.videoKey == state.key || !queued.prefetch) continue;
         _downloadQueue.remove(queued);
         if (!queued.completer.isCompleted) queued.completer.complete(false);
-      }
-    }
-    final jumped =
-        cancelSameVideoOutOfWindow ||
-        (state.playbackIndex != null &&
-            (firstIndex - state.playbackIndex!).abs() > 2);
-    if (jumped) {
-      final windowEnd = firstIndex + _lookaheadChunks;
-      for (final entry in state.transfers.entries.toList()) {
-        if (!entry.value.foreground &&
-            (entry.key < firstIndex || entry.key > windowEnd)) {
-          entry.value.cancelToken.cancel('seek window shifted');
-        }
-      }
-      for (final queued in _downloadQueue.toList()) {
-        if (queued.videoKey == state.key &&
-            queued.prefetch &&
-            (queued.index < firstIndex || queued.index > windowEnd)) {
-          _downloadQueue.remove(queued);
-          state.prefetchQueued.remove(queued.index);
-          if (!queued.completer.isCompleted) queued.completer.complete(false);
-        }
       }
     }
     _foregroundKey = state.key;
@@ -737,7 +715,7 @@ class HanimeMp4RangeProxy {
   }
 
   void _scheduleAhead(_Mp4State state, int firstIndex) {
-    if (!_prefetchEnabled || _playbackPaused || _appBackgrounded) return;
+    if (!_prefetchEnabled || _appBackgrounded) return;
     if (_foregroundKey != null && _foregroundKey != state.key) return;
     final current = state.playbackIndex;
     if (current != null && firstIndex != current + 1) return;
@@ -760,6 +738,47 @@ class HanimeMp4RangeProxy {
             }),
       );
     }
+    _scheduleWholeCache(state);
+  }
+
+  // Keep a bounded number of downloads in flight and preserve completed
+  // blocks across seeks. Files larger than the configured cache budget stay
+  // windowed, avoiding an endless download/eviction cycle.
+  void _scheduleWholeCache(_Mp4State state) {
+    final total = state.totalLength;
+    if (total == null || total <= 0 || total > _maxCacheBytesPerVideo ||
+        state.wholeCacheTask != null || !_prefetchEnabled || _appBackgrounded) {
+      return;
+    }
+    final generation = state.wholeCacheGeneration;
+    final count = (total + chunkSize - 1) ~/ chunkSize;
+    late final Future<void> task;
+    task = (() async {
+      for (var index = 0; index < count; index += _maxConcurrentPrefetches) {
+        if (generation != state.wholeCacheGeneration || !_prefetchEnabled ||
+            _appBackgrounded || _foregroundKey != state.key) {
+          return;
+        }
+        final end = math.min(index + _maxConcurrentPrefetches, count);
+        final results = await Future.wait(<Future<bool>>[
+          for (var i = index; i < end; i++)
+            _ensureChunk(state, i, prefetch: true),
+        ]);
+        if (results.any((success) => !success)) return;
+      }
+    })().catchError((Object error) {
+      AppLogger.w('HanimeMp4Range', 'MP4 全片缓存中断: $error');
+    }).whenComplete(() {
+      if (identical(state.wholeCacheTask, task)) {
+        state.wholeCacheTask = null;
+        // The app may have returned before the cancelled task finished.
+        if (generation != state.wholeCacheGeneration && _prefetchEnabled &&
+            !_appBackgrounded && _foregroundKey == state.key) {
+          _scheduleWholeCache(state);
+        }
+      }
+    });
+    state.wholeCacheTask = task;
   }
 
   void _notifyProgress(_Mp4State state) {
@@ -767,14 +786,15 @@ class HanimeMp4RangeProxy {
     final total = state.totalLength;
     if (cb == null || total == null || total <= 0) return;
     final now = DateTime.now();
-    if (_lastProgressNotifiedAt != null &&
+    final totalChunks = (total + chunkSize - 1) ~/ chunkSize;
+    if (state.cachedChunks.length < totalChunks &&
+        _lastProgressNotifiedAt != null &&
         now.difference(_lastProgressNotifiedAt!) <
             const Duration(milliseconds: 250)) {
       return;
     }
     _lastProgressNotifiedAt = now;
-    var contiguous = state.playbackIndex ?? 0;
-    final totalChunks = (total + chunkSize - 1) ~/ chunkSize;
+    var contiguous = 0;
     while (contiguous < totalChunks &&
         state.cachedChunks.contains(contiguous)) {
       contiguous++;
@@ -884,6 +904,7 @@ class HanimeMp4RangeProxy {
           await entry.file.delete();
           state.accessOrder.remove(entry.index);
           state.prefetchQueued.remove(entry.index);
+          state.cachedChunks.remove(entry.index);
           totalBytes -= entry.bytes;
         }
       }
@@ -931,6 +952,7 @@ class HanimeMp4RangeProxy {
       await entry.file.delete();
       entry.state.accessOrder.remove(entry.index);
       entry.state.prefetchQueued.remove(entry.index);
+      entry.state.cachedChunks.remove(entry.index);
       totalBytes -= entry.bytes;
     }
 

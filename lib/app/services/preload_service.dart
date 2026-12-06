@@ -1335,6 +1335,10 @@ class PreloadService {
 
       for (final dir in subDirs) {
         if (localCacheBytes <= targetLocalMax) break;
+        // Never remove the video that is currently being cached or played.
+        if (p.basename(dir.path) == HlsCacheProxy.instance.currentActiveVideoId) {
+          continue;
+        }
         final size = await _getDirSize(dir);
         try {
           await dir.delete(recursive: true);

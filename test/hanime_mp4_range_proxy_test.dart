@@ -236,13 +236,16 @@ void main() {
     }
   });
 
-  test('sliding window caps ahead prefetch and pause/resume gates work', () async {
+  test('full MP4 cache continues through pause and seek', () async {
     const chunkCount = 14;
     final bytes = List<int>.generate(
       chunkCount * HanimeMp4RangeProxy.chunkSize,
       (index) => (index * 17) & 0xff,
     );
-    var requestedChunks = <int>[];
+    final requestedChunks = <int>[];
+    final inFlight = Completer<void>();
+    final release = Completer<void>();
+    var cachedFraction = 0.0;
     final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final originSub = origin.listen((request) async {
       final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
@@ -251,7 +254,13 @@ void main() {
         totalLength: bytes.length,
       )!;
       final end = parsed.end ?? (bytes.length - 1);
-      requestedChunks.add(parsed.start ~/ HanimeMp4RangeProxy.chunkSize);
+      final index = parsed.start ~/ HanimeMp4RangeProxy.chunkSize;
+      requestedChunks.add(index);
+      if (requestedChunks.contains(1) && requestedChunks.contains(2) &&
+          !inFlight.isCompleted) {
+        inFlight.complete();
+      }
+      if (index == 1 || index == 2) await release.future;
       request.response.statusCode = HttpStatus.partialContent;
       request.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
       request.response.headers.set(
@@ -274,27 +283,38 @@ void main() {
 
       final upstreamUrl =
           'http://127.0.0.1:${origin.port}/watch/window-test.mp4';
+      proxy.onProgressUpdate = (_, fraction) => cachedFraction = fraction;
       await proxy.prefetchInitial(
         videoId: 'window-test',
         url: upstreamUrl,
         referer: 'https://hanime1.me/watch?v=window-test',
       );
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-      // Window is chunk 0 + 10 lookahead chunks (0..10) => should NOT fetch chunk 12 or 13.
-      expect(requestedChunks.contains(12), isFalse);
-      expect(requestedChunks.contains(13), isFalse);
-
-      // Pause gate stops further prefetches; prioritizeSeek jumps window safely.
+      await inFlight.future.timeout(const Duration(seconds: 5));
+      // Warming the next item must not switch or cancel the active download.
+      await proxy.prefetchInitial(
+        videoId: 'next-video',
+        url: 'http://127.0.0.1:${origin.port}/watch/next.mp4',
+        referer: 'https://hanime1.me/watch?v=next-video',
+        firstChunkOnly: true,
+      );
+      // Scrubbing pauses the player; the cache must still reach the end.
       proxy.setPlaybackPaused(true);
       proxy.prioritizeSeek(
         'window-test',
         const Duration(seconds: 110),
         const Duration(seconds: 140),
       );
-      proxy.setPlaybackPaused(false);
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-      expect(requestedChunks.any((idx) => idx >= 10), isTrue);
+      release.complete();
+      final deadline = DateTime.now().add(const Duration(seconds: 8));
+      while (cachedFraction < 1 && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(cachedFraction, 1);
+      expect(requestedChunks.where((i) => i == 1).length, 1);
+      expect(requestedChunks.where((i) => i == 2).length, 1);
     } finally {
+      if (!release.isCompleted) release.complete();
+      proxy.onProgressUpdate = null;
       proxy.setPlaybackPaused(false);
       proxy.setAppBackgrounded(false);
       await proxy.close();

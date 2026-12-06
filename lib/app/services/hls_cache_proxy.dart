@@ -76,20 +76,17 @@ class HlsCacheProxy {
   onProgressUpdate;
 
   // 内部下载任务控制
-  static const int _lookaheadSegments = 18;
   static const int _workerCount = 3;
   CancelToken? _cancelToken;
   final Set<int> _activeDownloadingIndices = <int>{};
   final Map<int, CancelToken> _workerTokens = {};
   final Map<int, Future<bool>> _inFlightSegmentFutures = <int, Future<bool>>{};
   final Set<int> _foregroundSegments = {};
-  int _prioritySegment = 0;
   final Set<int> _completedIndices = <int>{};
   int _contiguousCount = 0;
   HlsPlaylist? _currentPlaylist;
   double _currentDurationSeconds = 0.0;
   Uri? _activeBaseUri;
-  bool _playbackPaused = false;
   bool _appBackgrounded = false;
   Completer<void>? _wakeSignal;
   DateTime? _lastProgressNotifiedAt;
@@ -200,11 +197,8 @@ class HlsCacheProxy {
   }
 
   void setPlaybackPaused(bool paused) {
-    if (_playbackPaused == paused) return;
-    _playbackPaused = paused;
-    if (!paused && !_appBackgrounded) {
-      _wakeWorkers();
-    }
+    // Playback can pause briefly during scrubbing or rebuffering. The user's
+    // full-video cache continues independently until the app is backgrounded.
   }
 
   void setAppBackgrounded(bool backgrounded) {
@@ -214,7 +208,7 @@ class HlsCacheProxy {
       for (final token in _workerTokens.values.toList()) {
         if (!token.isCancelled) token.cancel('app backgrounded');
       }
-    } else if (!_playbackPaused) {
+    } else {
       _wakeWorkers();
     }
   }
@@ -236,33 +230,8 @@ class HlsCacheProxy {
     ]);
   }
 
-  /// 拖动/点击进度条时立即抢占：更新优先级窗口，取消窗口外旧分片，唤醒休眠 worker。
-  void prioritizeSeek(String videoId, Duration target, Duration totalDuration) {
-    final safeId = _safeCacheKey(videoId);
-    if (currentActiveVideoId != safeId && currentActiveVideoId != videoId) {
-      return;
-    }
-    final playlist = _currentPlaylist;
-    if (playlist == null || playlist.segments.isEmpty) return;
-    final totalMs = totalDuration.inMilliseconds;
-    final frac = totalMs > 0
-        ? (target.inMilliseconds / totalMs).clamp(0.0, 1.0)
-        : 0.0;
-    final idx = (frac * (playlist.segments.length - 1)).round().clamp(
-      0,
-      playlist.segments.length - 1,
-    );
-    _prioritySegment = idx;
-    _contiguousCount = idx;
-    for (final entry in _workerTokens.entries.toList()) {
-      if (entry.key < idx || entry.key > idx + _lookaheadSegments) {
-        if (!entry.value.isCancelled) {
-          entry.value.cancel('seek prioritized');
-        }
-      }
-    }
-    _wakeWorkers();
-  }
+  /// Seeking is served by foreground requests without restarting the full cache.
+  void prioritizeSeek(String videoId, Duration target, Duration totalDuration) {}
 
   /// 为列表预加载（极速模式）预取前 N 个分片到同一份磁盘缓存目录。
   Future<bool> prefetchFirstSegment(
@@ -357,7 +326,6 @@ class HlsCacheProxy {
     _workerTokens.clear();
     _inFlightSegmentFutures.clear();
     _foregroundSegments.clear();
-    _prioritySegment = 0;
     _cancelToken = null;
     _wakeWorkers();
     _lastProgressNotifiedAt = null;
@@ -650,6 +618,8 @@ class HlsCacheProxy {
     }
     stopCurrentAcceleration();
 
+    _currentPlaylist = playlist;
+    _currentDurationSeconds = playlist.durationSeconds;
     currentActiveVideoId = videoId;
     _activeBaseUri = baseUri;
     _cancelToken = CancelToken();
@@ -766,22 +736,18 @@ class HlsCacheProxy {
     CancelToken token,
   ) async {
     final ext = playlist.outputExtension;
+    final failures = <int, int>{};
 
     while (!token.isCancelled && currentActiveVideoId == videoId) {
-      if (_playbackPaused || _appBackgrounded) {
+      if (_appBackgrounded) {
         await _waitForWake(token);
         continue;
       }
 
       int? nextIdx;
-      final windowStart = _prioritySegment.clamp(0, playlist.segments.length - 1);
-      final windowEnd = math.min(
-        playlist.segments.length - 1,
-        windowStart + _lookaheadSegments,
-      );
-
-      // 仅在滑动前瞻窗口内寻找未完成分片，避免无节制整片拉流烧电。
-      for (int i = windowStart; i <= windowEnd; i++) {
+      // Fill from the beginning so the visible cache bar is a real prefix.
+      // Foreground seek requests bypass this queue without cancelling it.
+      for (int i = 0; i < playlist.segments.length; i++) {
         if (!_completedIndices.contains(i) &&
             !_activeDownloadingIndices.contains(i) &&
             !_foregroundSegments.contains(i)) {
@@ -793,6 +759,7 @@ class HlsCacheProxy {
 
       if (nextIdx == null) {
         if (_completedIndices.length >= playlist.segments.length) {
+          if (!isAccelerating.value) break;
           isAccelerating.value = false;
           speedStr.value = '全片极速缓存已完成';
           _notifyProgress(videoId, force: true);
@@ -802,7 +769,7 @@ class HlsCacheProxy {
           );
           break;
         }
-        // 前瞻窗口已缓存完毕：休眠等待播放推进或用户拖动 Seek 唤醒，不退出 worker。
+        // Other workers or the foreground own the remaining segments.
         await _waitForWake(token);
         continue;
       }
@@ -849,7 +816,7 @@ class HlsCacheProxy {
               try {
                 await tempFile.delete();
               } catch (_) {}
-              continue;
+              throw StateError('segment $segIndex was incomplete');
             }
           }
         }
@@ -857,6 +824,7 @@ class HlsCacheProxy {
           throw StateError('segment $segIndex was not written completely');
         }
         segOk = true;
+        failures.remove(segIndex);
         if (token.isCancelled || currentActiveVideoId != videoId) break;
         _completedIndices.add(segIndex);
         cachedSegments.value = _completedIndices.length;
@@ -864,7 +832,13 @@ class HlsCacheProxy {
       } catch (e) {
         if (token.isCancelled) break;
         if (downloadToken.isCancelled) continue;
-        await Future<void>.delayed(const Duration(milliseconds: 300));
+        final attempts = (failures[segIndex] ?? 0) + 1;
+        failures[segIndex] = attempts;
+        final seconds = math.min(30, 1 << math.min(attempts - 1, 5));
+        await Future.any<void>(<Future<void>>[
+          Future<void>.delayed(Duration(seconds: seconds)),
+          token.whenCancel.then((_) {}),
+        ]);
       } finally {
         if (!segCompleter.isCompleted) segCompleter.complete(segOk);
         if (identical(_inFlightSegmentFutures[segIndex], segCompleter.future)) {
@@ -877,6 +851,7 @@ class HlsCacheProxy {
           _workerTokens.remove(segIndex);
           _activeDownloadingIndices.remove(segIndex);
         }
+        _wakeWorkers();
       }
     }
   }
@@ -897,9 +872,6 @@ class HlsCacheProxy {
     accelerationProgress.value = frac;
 
     final durMs = (_currentDurationSeconds * 1000).toInt();
-    if (_contiguousCount < _prioritySegment) {
-      _contiguousCount = _prioritySegment;
-    }
     while (_contiguousCount < total &&
         _completedIndices.contains(_contiguousCount)) {
       _contiguousCount++;
@@ -924,18 +896,7 @@ class HlsCacheProxy {
     final generation = _cancelToken;
     Future<bool>? inFlightWorker;
     if (id == currentActiveVideoId) {
-      _prioritySegment = idx;
-      if (_contiguousCount < idx) _contiguousCount = idx;
       inFlightWorker = _inFlightSegmentFutures[idx];
-      // A seek changes which bytes matter. Cancel obsolete background work
-      // outside the new lookahead window, while preserving an in-flight target.
-      for (final entry in _workerTokens.entries.toList()) {
-        if (entry.key < idx || entry.key > idx + _lookaheadSegments) {
-          if (!entry.value.isCancelled) {
-            entry.value.cancel('foreground playback moved');
-          }
-        }
-      }
       _wakeWorkers();
     }
 
@@ -1067,6 +1028,7 @@ class HlsCacheProxy {
       }
       if (id == currentActiveVideoId && identical(generation, _cancelToken)) {
         _foregroundSegments.remove(idx);
+        _wakeWorkers();
       }
     }
   }
