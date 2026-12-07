@@ -1,10 +1,10 @@
 {
-  "tag_name": "v3.0.0",
-  "body": "优化稳定性和播放体验；PornHub 全部订阅改为读取官网订阅列表，并支持分页。",
+  "tag_name": "v3.2.1",
+  "body": "加强下载目录迁移保护，修复 TS 转换失败时的扩展名问题和 91 域名检测超时竞态。",
   "assets": [
     {
-      "name": "playback-warehouse-arm64.apk",
-      "browser_download_url": "https://github.com/vialoyed-ctrl/video_browser2/releases/download/v3.0.0/playback-warehouse-arm64.apk"
+      "name": "video_browser_3.2.1_arm64.apk",
+      "browser_download_url": "https://github.com/vialoyed-ctrl/video_browser2/releases/download/v3.2.1/video_browser_3.2.1_arm64.apk"
     }
   ]
 }
