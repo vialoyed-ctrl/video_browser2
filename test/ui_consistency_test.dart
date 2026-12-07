@@ -116,6 +116,7 @@ void main() {
       expect(controller.volume.value, closeTo(50, .001));
       controller.endVolumeGesture();
       await tester.pump(const Duration(milliseconds: 1600));
+      controller.onClose();
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
         channel,
         null,
@@ -147,6 +148,7 @@ void main() {
       controller.endVolumeGesture();
       expect(calls.where((c) => c.method == 'setVolume').length, 1);
       await tester.pump(const Duration(milliseconds: 1600));
+      controller.onClose();
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
         channel,
         null,

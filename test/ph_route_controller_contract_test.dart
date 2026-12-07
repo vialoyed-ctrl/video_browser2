@@ -95,14 +95,14 @@ void main() {
       expect(s.profiles.length, 1);
     });
   }
-  test('playlist details precede videos and rejected reset does not interrupt load', () async {
+  test('playlist details precede videos and rejected append does not interrupt load', () async {
     final s = PhRouteFixture();
     final c = PornHubPlaylistController(s, id: '123');
     addTearDown(c.dispose);
     final first = c.load(reset: true);
     expect(s.requests, isEmpty);
     expect(s.detailRefreshes, [true]);
-    await c.load(reset: true, targetPage: 8);
+    await c.load();
     expect(s.details.length, 1);
     s.details.last.complete(routeDetails);
     await Future<void>.value();

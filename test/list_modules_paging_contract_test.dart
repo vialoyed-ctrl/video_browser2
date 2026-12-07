@@ -129,7 +129,7 @@ void main() {
     },
   );
   test(
-    'Hanime ranking uses actual page metadata and preserves duplicate append',
+    'Hanime ranking uses actual page metadata and deduplicates overlapping append',
     () async {
       final source = HanimeFixture();
       final controller = Hanime1Controller(source);
@@ -143,7 +143,7 @@ void main() {
       expect(source.rankArgs, [('本日排行', 1), ('本日排行', 4)]);
       source.ranks.last.complete(page(['a', 'b'], 4, more: false));
       await next;
-      expect(controller.rankingVideos.map((v) => v.id), ['a', 'a', 'a', 'b']);
+      expect(controller.rankingVideos.map((v) => v.id), ['a', 'a', 'b']);
       expect(controller.rankingPage.value, 4);
       expect(controller.rankingTotalPages.value, 9);
       await controller.loadMoreRanking();
@@ -193,7 +193,7 @@ void main() {
     },
   );
   test(
-    'Hanime subscriptions preserve creator filters and duplicate append',
+    'Hanime subscriptions preserve creator filters and deduplicates overlapping append',
     () async {
       final source = HanimeFixture();
       final controller = Hanime1Controller(source);
@@ -222,7 +222,7 @@ void main() {
       expect(source.subscriptions, hasLength(2));
       source.subscriptions.last.complete(sub(['a', 'b'], 4, more: false));
       await next;
-      expect(controller.subVideos.map((v) => v.id), ['a', 'a', 'b']);
+      expect(controller.subVideos.map((v) => v.id), ['a', 'b']);
       expect(controller.subscriptionsPage.value, 4);
       expect(controller.subscriptionsTotalPages.value, 8);
     },
@@ -302,7 +302,7 @@ void main() {
     expect(controller.stateOf('/a'), same(controller.stateOf('/a')));
   });
   test(
-    'PornHub append guards concurrent loads and preserves duplicate entries',
+    'PornHub append guards concurrent loads and deduplicates overlapping entries',
     () async {
       final source = PornHubFixture();
       final controller = PornHubController(source);
@@ -319,7 +319,6 @@ void main() {
       source.requests.last.complete(page(['a', 'b'], 2, more: false));
       await next;
       expect(controller.stateOf('/a').items.map((v) => v.id), [
-        'a',
         'a',
         'a',
         'b',
