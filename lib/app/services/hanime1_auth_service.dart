@@ -280,6 +280,23 @@ class Hanime1AuthService extends GetxService {
     return page;
   }
 
+  Future<Hanime1AccountPage> fetchBrowserWatchPage(Uri uri) async {
+    final browser = _browserSession;
+    final uid = userId.value;
+    final version = _sessionVersion;
+    if (browser == null || !isLoggedIn.value || uid.isEmpty ||
+        !Hanime1WebSession.isSite(uri) || uri.path != '/watch') {
+      throw StateError('No matching browser account');
+    }
+    final page = await browser.getWatch(uri,
+        accountPage: Uri.parse('https://hanime1.me/user/${Uri.encodeComponent(uid)}'));
+    if (version != _sessionVersion) throw StateError('Account changed');
+    if (page.path != '/watch' || (page.status != null && page.status != 200)) {
+      throw StateError('Watch request rejected');
+    }
+    return page;
+  }
+
   static String extractDisplayNameFromHtml(String html) {
     if (html.isEmpty) return '';
     final profileMatch = _profileNameRe.firstMatch(html);

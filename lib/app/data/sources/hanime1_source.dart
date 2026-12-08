@@ -2036,7 +2036,8 @@ class Hanime1Source implements VideoSource {
   ///
   /// 只在用户主动点开时调用；后台预取走 [fetchDetailAnonymous]。
   Future<void> markWatched(String videoId) async {
-    if (!Hanime1AuthService.to.isLoggedIn.value) return;
+    final auth = Hanime1AuthService.to;
+    if (!auth.isLoggedIn.value) return;
     var vid = videoId;
     if (vid.contains('v=')) {
       vid = Uri.tryParse(vid)?.queryParameters['v'] ?? vid;
@@ -2046,10 +2047,16 @@ class Hanime1Source implements VideoSource {
     }
     if (vid.isEmpty) return;
     try {
-      await _dio.get<String>(
-        '$baseUrl/watch?v=${Uri.encodeQueryComponent(vid)}',
-        options: Options(headers: _buildHeaders()),
-      );
+      final uri = Uri.parse('$baseUrl/watch?v=${Uri.encodeQueryComponent(vid)}');
+      if (auth.usesBrowserSession) {
+        await auth.fetchBrowserWatchPage(uri);
+      } else {
+        final response = await _dio.get<String>(uri.toString(),
+            options: Options(headers: _buildHeaders()));
+        if (response.statusCode != 200 || response.realUri.path != '/watch') {
+          throw StateError('Watch request rejected');
+        }
+      }
       AppLogger.i('Hanime1Source', '已上报官网观看记录: $vid');
     } catch (e) {
       AppLogger.w('Hanime1Source', '上报官网观看记录失败: $e');
@@ -2979,7 +2986,10 @@ class Hanime1Source implements VideoSource {
       }
     }
     final existing = _userTabInFlight[cacheKey];
-    if (existing != null) return existing;
+    if (existing != null) {
+      if (!forceRefresh) return existing;
+      await existing;
+    }
 
     final future = () async {
       try {

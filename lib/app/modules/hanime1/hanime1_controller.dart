@@ -186,6 +186,10 @@ class Hanime1Controller extends GetxController {
   }
 
   final RxInt profileTabIndex = 0.obs;
+  int _historyRevision = 0;
+  int _historyLoadedRevision = 0;
+  bool get historyDirty => _historyRevision != _historyLoadedRevision;
+  void markHistoryDirty() => _historyRevision++;
   static const List<String> profileTabLabels = <String>['觀看紀錄', '稍後觀看', '讚好的影片', '播放清單'];
   static const List<String> profileTabKeys = <String>['histories', 'saves', 'likes', 'playlists'];
 
@@ -813,6 +817,10 @@ class Hanime1Controller extends GetxController {
     final epoch = _userEpoch;
 
     final cached = userTabPages[key];
+    final historyRevision = _historyRevision;
+    if (key == 'histories' && historyRevision != _historyLoadedRevision) {
+      force = true;
+    }
     if (!force &&
         cached != null &&
         cached.items.isNotEmpty &&
@@ -849,9 +857,11 @@ class Hanime1Controller extends GetxController {
         key,
         page: 1,
         sort: sort,
+        forceRefresh: force,
       );
       if (_currentUser(uid, epoch) && _userTabRequests[key] == request) {
         userTabPages[key] = data;
+        if (key == 'histories') _historyLoadedRevision = historyRevision;
         if (sort == 'latest' && data.items.isNotEmpty) {
           unawaited(DiskJsonSnapshotCache.instance.writeJson(snapKey, {
             'items': data.items.map((v) => v.toJson()).toList(),

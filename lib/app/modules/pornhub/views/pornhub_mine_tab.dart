@@ -199,7 +199,7 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
       case PornHubMineSection.savedPlaylists:
         _ctrl.selectMineSlot(section: 2);
       case PornHubMineSection.history:
-        if (_ctrl.history.isEmpty) unawaited(_ctrl.loadHistory());
+        if (_ctrl.history.isEmpty || _ctrl.historyDirty) unawaited(_ctrl.loadHistory());
     }
   }
 
