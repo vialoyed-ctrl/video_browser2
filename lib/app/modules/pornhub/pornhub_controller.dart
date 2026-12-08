@@ -142,7 +142,7 @@ class PornHubController extends GetxController {
         }
       }
     } else if (sec == 3) {
-      if (history.isEmpty) unawaited(loadHistory());
+      if (history.isEmpty || historyDirty) unawaited(loadHistory());
     }
   }
 
@@ -797,6 +797,10 @@ class PornHubController extends GetxController {
   // ── 「我的」页面用：观看历史 + 我收藏的片单 ───────────────────────────────
   /// 观看历史 `/users/<name>/videos/recent`
   final RxList<VideoItem> history = <VideoItem>[].obs;
+  int _historyRevision = 0;
+  int _historyLoadedRevision = 0;
+  bool get historyDirty => _historyRevision != _historyLoadedRevision;
+  void markHistoryDirty() => _historyRevision++;
   final RxBool isLoadingHistory = false.obs;
   final RxnString historyError = RxnString();
   int _historyRequest = 0;
@@ -1359,6 +1363,8 @@ class PornHubController extends GetxController {
       return;
     }
     final accountEpoch = _accountEpoch;
+    final historyRevision = _historyRevision;
+    if (!append && targetPage == 1 && historyDirty) force = true;
     final snapKey = '${_mineCachePrefix()}_history_v1';
     var hadCache = false;
     if (!force && !append && targetPage == 1) {
@@ -1393,6 +1399,7 @@ class PornHubController extends GetxController {
         history.addAll(page.items.where((v) => seen.add(v.id)));
       } else {
         history.assignAll(page.items);
+        if (targetPage == 1) _historyLoadedRevision = historyRevision;
       }
       historyPage.value = page.page;
       historyHasMore.value = page.hasMore;
@@ -1533,7 +1540,7 @@ class PornHubController extends GetxController {
     isLoadingPlaylistVideos.value = true;
     playlistVideosError.value = null;
     try {
-      final page = await _source.fetchPersonalPlaylistVideos(
+      final page = await _source.fetchPlaylistVideos(
         id,
         page: _playlistNextPage,
       );
@@ -1605,7 +1612,7 @@ class PornHubController extends GetxController {
       playlistVideosError.value = null;
     }
     try {
-      final page = await _source.fetchPersonalPlaylistVideos(
+      final page = await _source.fetchPlaylistVideos(
         playlistId,
         page: targetPage,
       );

@@ -88,6 +88,20 @@ class Hanime1WebSession {
     });
   }
 
+  /// Uses the authenticated page's fetch, never loading a watch page in WebView.
+  Future<Hanime1AccountPage> getWatch(Uri uri, {required Uri accountPage}) async {
+    if (!isSite(uri) || uri.path != '/watch' || !isSite(accountPage)) {
+      throw ArgumentError('Invalid watch URL');
+    }
+    if (!_sessionPrimed || _webView == null) await get(accountPage);
+    final webView = _webView;
+    if (!_sessionPrimed || webView == null) throw StateError('Browser session unavailable');
+    _resetIdleParkTimer();
+    final result = await _fetchInPage(webView, uri, headersOnly: true);
+    if (result == null) throw StateError('Browser watch request failed');
+    return result;
+  }
+
   Future<Hanime1AccountPage> _getFastOrLoad(Uri uri) async {
     if (!isSite(uri)) throw ArgumentError.value(uri.host, 'host');
     // Once WebView is already on hanime1.me, in-page fetch() skips subresource
@@ -111,7 +125,9 @@ class Hanime1WebSession {
 
   Future<Hanime1AccountPage?> _fetchInPage(
     WebViewController controller,
-    Uri uri,
+    Uri uri, {
+    bool headersOnly = false,
+  }
   ) async {
     final reqId = ++_fetchSeq;
     final completer = Completer<Hanime1AccountPage?>();
@@ -126,7 +142,8 @@ class Hanime1WebSession {
               return;
             }
             const resp = await fetch($targetJson, { credentials: 'include' });
-            const html = await resp.text();
+            const html = ${headersOnly ? "''" : 'await resp.text()'};
+            ${headersOnly ? 'if (resp.body) await resp.body.cancel();' : ''}
             const finalUrl = new URL(resp.url || $targetJson, location.origin);
             Hanime1FetchBridge.postMessage(JSON.stringify({
               id: $reqId,

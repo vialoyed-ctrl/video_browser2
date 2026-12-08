@@ -247,7 +247,7 @@ void main() {
         reason: 'waiting for a new page only updates the footer',
       );
       source.requests.last.complete(
-        VideoPage(items: videos('second'), page: 2, hasMore: false),
+        VideoPage(items: videos('second'), page: 2, totalPages: 2, hasMore: false),
       );
       await pending;
       await tester.pumpAndSettle();
@@ -256,10 +256,10 @@ void main() {
           .controller!;
       scroll.jumpTo(scroll.position.maxScrollExtent);
       await tester.pumpAndSettle();
-      expect(find.text('第 2 页'), findsOneWidget);
+      expect(find.text('第 2 页 · 共 2 页'), findsOneWidget);
       scroll.jumpTo(0);
       await tester.pumpAndSettle();
-      expect(find.text('第 1 页'), findsOneWidget);
+      expect(find.text('第 1 页 · 共 2 页'), findsOneWidget);
     },
   );
   for (final throws in [false, true]) {
@@ -292,7 +292,7 @@ void main() {
         expect(source.arguments, [('/fixture', 2), ('/fixture', 2)]);
         expect(find.text('第 1 页'), findsOneWidget);
         source.requests.last.complete(
-          VideoPage(items: videos('retried'), page: 2, hasMore: false),
+          VideoPage(items: videos('retried'), page: 2, totalPages: 2, hasMore: false),
         );
         await tester.pumpAndSettle();
         final scroll = tester
@@ -300,7 +300,7 @@ void main() {
             .controller!;
         scroll.jumpTo(scroll.position.maxScrollExtent);
         await tester.pumpAndSettle();
-        expect(find.text('第 2 页'), findsOneWidget);
+        expect(find.text('第 2 页 · 共 2 页'), findsOneWidget);
       },
     );
   }

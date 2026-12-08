@@ -55,9 +55,21 @@ class StoragePaths {
     void Function(String message)? onProgress,
   }) async {
     final oldRoot = await root();
-    if (p.canonicalize(oldRoot.path) == p.canonicalize(newPath)) {
+    final oldResolved = await _resolveMigrationPath(oldRoot.path);
+    final newResolved = await _resolveMigrationPath(newPath);
+    if (p.canonicalize(oldResolved) == p.canonicalize(newResolved)) {
       return 0;
     }
+
+    if (p.isWithin(oldResolved, newResolved) ||
+        p.isWithin(newResolved, oldResolved)) {
+      throw StateError('新旧下载目录不能互相包含');
+    }
+    if (TaskRepository.instance.all.any((task) => task.isActive)) {
+      throw StateError('请先停止所有正在进行或等待中的下载任务');
+    }
+
+    await _checkMigrationTargets(oldRoot, Directory(newPath), <String>{});
 
     final newDir = Directory(newPath);
     if (!newDir.existsSync()) {
@@ -133,6 +145,64 @@ class StoragePaths {
     return migratedTasksCount;
   }
 
+  static Future<String> _resolveMigrationPath(String path) async {
+    var current = p.normalize(p.absolute(path));
+    final missing = <String>[];
+    while (!await Directory(current).exists()) {
+      final parent = p.dirname(current);
+      if (parent == current) throw StateError('无法访问下载目录：$path');
+      missing.add(p.basename(current));
+      current = parent;
+    }
+    var resolved = await Directory(current).resolveSymbolicLinks();
+    for (final segment in missing.reversed) {
+      resolved = p.join(resolved, segment);
+    }
+    return resolved;
+  }
+
+  static Future<void> _checkMigrationTargets(
+    Directory source,
+    Directory destination,
+    Set<String> targets,
+  ) async {
+    if (!await source.exists()) return;
+    await for (final entity in source.list(followLinks: false)) {
+      final name = p.basename(entity.path);
+      if (name.startsWith('.')) continue;
+      final safeName = VideoItem.sanitizeFileName(name);
+      final target = p.join(destination.path, safeName);
+      final key = p.canonicalize(target);
+      if (!targets.add(key)) throw StateError('迁移后文件名冲突：$target');
+      final targetType = await FileSystemEntity.type(
+        target,
+        followLinks: false,
+      );
+      if (entity is Directory) {
+        if (targetType != FileSystemEntityType.notFound &&
+            targetType != FileSystemEntityType.directory) {
+          throw StateError('目标路径已存在：$target');
+        }
+        await _checkMigrationTargets(entity, Directory(target), targets);
+      } else if (entity is File) {
+        if (targetType != FileSystemEntityType.notFound) {
+          throw StateError('目标文件已存在：$target');
+        }
+        if (safeName.toLowerCase().endsWith('.ts')) {
+          final mp4 = target.replaceAll(
+            RegExp(r'\.ts$', caseSensitive: false),
+            '.mp4',
+          );
+          if (!targets.add(p.canonicalize(mp4)) ||
+              await FileSystemEntity.type(mp4, followLinks: false) !=
+                  FileSystemEntityType.notFound) {
+            throw StateError('目标文件已存在或名称冲突：$mp4');
+          }
+        }
+      }
+    }
+  }
+
   static Future<void> _copyAndRemoveDirectory(
     Directory source,
     Directory destination, {
@@ -174,7 +244,7 @@ class StoragePaths {
                 '.mp4',
               )
             : safeName;
-        final destPath = p.join(destination.path, targetFileName);
+        var destPath = p.join(destination.path, targetFileName);
 
         var converted = false;
         if (isTs) {
@@ -195,6 +265,11 @@ class StoragePaths {
         }
 
         if (!converted) {
+          if (isTs) {
+            final incompleteMp4 = File(destPath);
+            if (await incompleteMp4.exists()) await incompleteMp4.delete();
+            destPath = p.join(destination.path, safeName);
+          }
           // 普通文件或未转码成功的直接移动（先 rename，跨卷异常则 copy + delete）
           try {
             await entity.rename(destPath);

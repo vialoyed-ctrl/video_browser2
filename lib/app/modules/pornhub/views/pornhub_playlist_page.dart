@@ -148,7 +148,10 @@ class _PornHubPlaylistPageState extends State<PornHubPlaylistPage> {
       preserveEmptyAppend: _controller.lastLoadWasAppend,
       replacementGeneration: _controller.replacementGeneration,
       footer: _footer,
-      gridBuilder: (pageItems) => SliverPornHubGrid(videos: pageItems),
+      gridBuilder: (pageItems) => SliverPornHubGrid(
+        videos: pageItems,
+        playlistId: widget.id,
+      ),
     );
   }
 

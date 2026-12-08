@@ -28,14 +28,20 @@ abstract class AppNavigator {
   }
 
   /// 打开视频播放页：使用显式组件传参构造，完全独立于 GetX 的全局静态 arguments，支持无限多层安全压栈
-  static Future<T?>? toPlayer<T>(VideoItem video) {
+  static Future<T?>? toPlayer<T>(
+    VideoItem video, {
+    String? pornHubPlaylistId,
+  }) {
     AppLogger.i(
       'Navigator',
-      '🚀 toPlayer 压栈导航: ${video.title} (id: ${video.id})',
+      '🚀 toPlayer 压栈导航: ${video.title} (id: ${video.id}${pornHubPlaylistId != null && pornHubPlaylistId.isNotEmpty ? ', playlistId: $pornHubPlaylistId' : ''})',
     );
     PlayerService.instance.preOpen(video);
     return Get.to<T>(
-      () => PlayerView(videoItem: video),
+      () => PlayerView(
+        videoItem: video,
+        pornHubPlaylistId: pornHubPlaylistId,
+      ),
       preventDuplicates: false,
       transition: Transition.fadeIn,
       duration: const Duration(milliseconds: 180),

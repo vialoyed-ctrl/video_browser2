@@ -23,11 +23,13 @@ class SliverPornHubGrid extends StatelessWidget {
     super.key,
     required this.videos,
     this.onDownload,
+    this.playlistId,
     this.padding = const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
   });
 
   final List<VideoItem> videos;
   final void Function(VideoItem video)? onDownload;
+  final String? playlistId;
   final EdgeInsets padding;
 
   @override
@@ -45,7 +47,10 @@ class SliverPornHubGrid extends StatelessWidget {
           return BiliVideoCardV(
             key: ValueKey('${video.id}_${video.thumbnailUrl ?? ''}'),
             video: video,
-            onTap: () => AppNavigator.toPlayer(video),
+            onTap: () => AppNavigator.toPlayer(
+              video,
+              pornHubPlaylistId: playlistId,
+            ),
             onAuthorTap: () => AppNavigator.toPornHubAuthor(
               video.author,
               path: video.authorUrl,

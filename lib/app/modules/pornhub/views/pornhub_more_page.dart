@@ -274,6 +274,7 @@ class _PlaylistsPaneState extends State<_PlaylistsPane> {
             MaterialPageRoute<void>(
               builder: (_) => _CollectionPage(
                 title: playlist.title,
+                playlistId: playlist.id,
                 fetcher: (page) =>
                     widget.source.fetchPlaylistVideos(playlist.id, page: page),
               ),
@@ -401,10 +402,15 @@ class _StarsPaneState extends State<_StarsPane> {
 
 /// 片单 / 明星 共用的集合详情。
 class _CollectionPage extends StatefulWidget {
-  const _CollectionPage({required this.title, required this.fetcher});
+  const _CollectionPage({
+    required this.title,
+    required this.fetcher,
+    this.playlistId,
+  });
 
   final String title;
   final Future Function(int page) fetcher;
+  final String? playlistId;
 
   @override
   State<_CollectionPage> createState() => _CollectionPageState();
@@ -478,6 +484,7 @@ class _CollectionPageState extends State<_CollectionPage> {
                   ),
                   gridBuilder: (pageItems) => SliverPornHubGrid(
                     videos: pageItems,
+                    playlistId: widget.playlistId,
                     onDownload: enqueuePornHubDownload,
                   ),
                 ),

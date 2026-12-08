@@ -976,6 +976,21 @@ class PornHubSource implements VideoSource {
     return headers;
   }
 
+  static String _extractSetCookies(Headers headers) {
+    final raw = headers['set-cookie'];
+    if (raw == null || raw.isEmpty) return '';
+    final map = <String, String>{};
+    for (final item in raw) {
+      final pair = item.split(';').first.trim();
+      final eq = pair.indexOf('=');
+      if (eq <= 0) continue;
+      final k = pair.substring(0, eq).trim();
+      final v = pair.substring(eq + 1).trim();
+      if (k.isNotEmpty) map[k] = v;
+    }
+    return map.entries.map((e) => '${e.key}=${e.value}').join('; ');
+  }
+
   Future<String?> _getHtml(
     String url, {
     CancelToken? cancelToken,
@@ -983,6 +998,8 @@ class PornHubSource implements VideoSource {
     bool anonymous = true,
     bool allowEmpty = false,
     String? playbackAgent,
+    String? extraCookie,
+    void Function(String cookie)? onSetCookie,
   }) async => (await _getHtmlResult(
     url,
     cancelToken: cancelToken,
@@ -990,6 +1007,8 @@ class PornHubSource implements VideoSource {
     anonymous: anonymous,
     allowEmpty: allowEmpty,
     playbackAgent: playbackAgent,
+    extraCookie: extraCookie,
+    onSetCookie: onSetCookie,
   )).html;
 
 
@@ -1001,6 +1020,8 @@ class PornHubSource implements VideoSource {
     bool allowEmpty = false,
     String? playbackAgent,
     bool requireAuthenticatedPage = false,
+    String? extraCookie,
+    void Function(String cookie)? onSetCookie,
   }) async {
     _ensureAccountSession();
     final account = _currentAccountStamp;
@@ -1009,6 +1030,12 @@ class PornHubSource implements VideoSource {
       playback: playback,
       playbackAgent: playbackAgent,
     );
+    if (extraCookie != null && extraCookie.isNotEmpty) {
+      headers['Cookie'] = PornHubVerificationSession.merge(
+        headers['Cookie'] ?? '',
+        extraCookie,
+      );
+    }
     final safeLabel = _safeUrlLabel(url);
     if (!isAllowedPageUrl(url)) {
       AppLogger.w('PornHub', '拒绝非 HTTPS 或非本站页面请求: $safeLabel');
@@ -1055,6 +1082,16 @@ class PornHubSource implements VideoSource {
               },
             );
         if (!anonymous && account != _currentAccountStamp) return (html: null, accessError: null);
+        if (onSetCookie != null) {
+          final respCookie = _extractSetCookies(resp.headers);
+          if (respCookie.isNotEmpty) {
+            headers['Cookie'] = PornHubVerificationSession.merge(
+              headers['Cookie'] ?? '',
+              respCookie,
+            );
+            onSetCookie(respCookie);
+          }
+        }
         final status = resp.statusCode ?? 0;
         if (status >= 300 && status < 400) {
           final location = resp.headers.value('location');
@@ -2722,6 +2759,7 @@ class PornHubSource implements VideoSource {
 
   final Map<String, PornHubPlaylistDetails> _playlistDetails = {};
   final Map<String, Map<int, int>> _playlistPageCounts = {};
+  final Map<String, String> _playlistGuestCookies = {};
 
   Future<PornHubPlaylistDetails> fetchPlaylistDetails(
     String id, {
@@ -2754,13 +2792,31 @@ class PornHubSource implements VideoSource {
 
     final epoch = _accountEpoch;
     final task = () async {
-      final html = await _getHtml('$baseUrl/playlist/$id', anonymous: !authenticated);
+      var capturedGuestCookie = '';
+      final html = await _getHtml(
+        '$baseUrl/playlist/$id',
+        anonymous: !authenticated,
+        onSetCookie: authenticated
+            ? null
+            : (cookie) {
+                capturedGuestCookie = PornHubVerificationSession.merge(
+                  capturedGuestCookie,
+                  cookie,
+                );
+              },
+      );
       if (html == null || _isUnavailableListPage(html)) {
         throw const PornHubRequestException();
       }
       final detail = await _runParsePlaylistDetailsHtml(id, html);
       if (epoch == _accountEpoch) {
         _playlistDetails[cacheKey] = detail;
+        if (!authenticated && capturedGuestCookie.isNotEmpty) {
+          _playlistGuestCookies[id] = capturedGuestCookie;
+          if (_playlistGuestCookies.length > 64) {
+            _playlistGuestCookies.remove(_playlistGuestCookies.keys.first);
+          }
+        }
         if (forceRefresh) _playlistPageCounts.remove(cacheKey);
         if (_playlistDetails.length > 64) {
           _playlistDetails.remove(_playlistDetails.keys.first);
@@ -2876,6 +2932,7 @@ class PornHubSource implements VideoSource {
         _pageUrl(detail.chunkUrl, page),
         anonymous: !authenticated,
         allowEmpty: true,
+        extraCookie: authenticated ? null : _playlistGuestCookies[playlistId],
       );
       final html = response.html;
       if (html == null) return _failedPage(page, response.accessError);

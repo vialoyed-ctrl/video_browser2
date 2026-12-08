@@ -43,9 +43,10 @@ import 'widgets/player_hud.dart';
 import 'widgets/seek_indicators.dart';
 
 class PlayerView extends StatefulWidget {
-  const PlayerView({super.key, this.videoItem});
+  const PlayerView({super.key, this.videoItem, this.pornHubPlaylistId});
 
   final VideoItem? videoItem;
+  final String? pornHubPlaylistId;
 
   @override
   State<PlayerView> createState() => _PlayerViewState();
@@ -88,7 +89,10 @@ class _PlayerViewState extends State<PlayerView> {
       '🎬 初始化 PlayerView (tag: $_tag), 视频: ${targetVideo?.title}',
     );
     controller = Get.put(
-      PlayerController(initialVideo: targetVideo),
+      PlayerController(
+        initialVideo: targetVideo,
+        pornHubPlaylistId: widget.pornHubPlaylistId,
+      ),
       tag: _tag,
     );
   }
@@ -631,12 +635,16 @@ class _PlayerViewState extends State<PlayerView> {
       final totalPages = controller.authorPlaylistTotalPages.value;
       final hasMore = controller.authorPlaylistHasMore.value;
       final isLoading = controller.authorPlaylistLoading.value;
+      final replacing = controller.authorPlaylistReplacing.value;
+      final loadError = controller.authorPlaylistError.value;
+      final hideOldResults = replacing || controller.authorPlaylistReplacementFailed.value;
 
       // 统一使用全局排好序的已加载列表；若为分页作者列表，在末尾保留翻页控制条
       final rows = <({VideoItem? video, int? dividerPage})>[
-        for (final v in fallbackItems) (video: v, dividerPage: null),
+        if (!hideOldResults)
+          for (final v in fallbackItems) (video: v, dividerPage: null),
       ];
-      if (chunks.isNotEmpty) {
+      if (!hideOldResults && chunks.isNotEmpty) {
         rows.add((video: null, dividerPage: chunks.last.page));
       }
 
@@ -727,15 +735,28 @@ class _PlayerViewState extends State<PlayerView> {
                             padding: const EdgeInsets.only(bottom: 6),
                             child: LinearProgressIndicator(minHeight: 2, color: context.cAccent, backgroundColor: Colors.white12),
                           ),
+                        if (loadError != null)
+                          TextButton(
+                            onPressed: () => controller.loadAuthorPlaylist(
+                              page: controller.authorPlaylistReplacementFailed.value || chunks.isEmpty
+                                  ? 1
+                                  : (oldestFirst ? chunks.first.page - 1 : chunks.last.page + 1),
+                              append: !controller.authorPlaylistReplacementFailed.value && chunks.isNotEmpty,
+                            ),
+                            child: Text(loadError),
+                          ),
                         Expanded(
                           child: NotificationListener<ScrollNotification>(
                             onNotification: (n) {
-                              if (n.metrics.extentAfter < 180 &&
+                              if (n is ScrollUpdateNotification &&
+                                  n.dragDetails != null &&
+                                  n.metrics.extentAfter < 180 &&
+                                  loadError == null &&
                                   hasMore &&
-                                  !isLoading) {
+                                  !isLoading && chunks.isNotEmpty) {
                                 unawaited(
                                   controller.loadAuthorPlaylist(
-                                    page: controller.authorPlaylistPage.value + 1,
+                                    page: oldestFirst ? chunks.first.page - 1 : chunks.last.page + 1,
                                     append: true,
                                   ),
                                 );
@@ -753,8 +774,10 @@ class _PlayerViewState extends State<PlayerView> {
                                   final firstPg = chunks.isNotEmpty ? chunks.first.page : row.dividerPage!;
                                   final lastPg = chunks.isNotEmpty ? chunks.last.page : row.dividerPage!;
                                   final loadedPages = chunks.map((e) => e.page).toSet();
-                                  final canPrev = firstPg > 1 && !loadedPages.contains(firstPg - 1) && !isLoading;
-                                  final canNext = (hasMore || lastPg < totalPages) && !loadedPages.contains(lastPg + 1) && !isLoading;
+                                  final previousPage = oldestFirst ? lastPg + 1 : firstPg - 1;
+                                  final nextPage = oldestFirst ? firstPg - 1 : lastPg + 1;
+                                  final canPrev = previousPage >= 1 && previousPage <= totalPages && !loadedPages.contains(previousPage) && !isLoading;
+                                  final canNext = nextPage >= 1 && hasMore && !loadedPages.contains(nextPage) && !isLoading;
                                   return Padding(
                                     padding: const EdgeInsets.symmetric(vertical: 4),
                                     child: Row(
@@ -765,7 +788,7 @@ class _PlayerViewState extends State<PlayerView> {
                                         InkWell(
                                           borderRadius: BorderRadius.circular(12),
                                           onTap: canPrev
-                                              ? () => unawaited(controller.loadAuthorPlaylist(page: firstPg - 1, append: true))
+                                              ? () => unawaited(controller.loadAuthorPlaylist(page: previousPage, append: true))
                                               : null,
                                           child: Padding(
                                             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
@@ -782,7 +805,9 @@ class _PlayerViewState extends State<PlayerView> {
                                         Padding(
                                           padding: const EdgeInsets.symmetric(horizontal: 6),
                                           child: Text(
-                                            firstPg == lastPg ? '第$lastPg页' : '第$firstPg-$lastPg页',
+                                            firstPg == lastPg
+                                                ? '第$lastPg页'
+                                                : (oldestFirst ? '第$lastPg-$firstPg页' : '第$firstPg-$lastPg页'),
                                             style: const TextStyle(
                                               fontSize: 11.5,
                                               color: Colors.white70,
@@ -793,7 +818,7 @@ class _PlayerViewState extends State<PlayerView> {
                                         InkWell(
                                           borderRadius: BorderRadius.circular(12),
                                           onTap: canNext
-                                              ? () => unawaited(controller.loadAuthorPlaylist(page: lastPg + 1, append: true))
+                                              ? () => unawaited(controller.loadAuthorPlaylist(page: nextPage, append: true))
                                               : null,
                                           child: Padding(
                                             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),

@@ -826,10 +826,8 @@ class Site91Source implements VideoSource {
     final result = Completer<T?>();
     var cursor = 0;
     var active = 0;
-    Timer? timer;
     void settle(T? value) {
       if (result.isCompleted) return;
-      timer?.cancel();
       result.complete(value);
     }
 
@@ -858,7 +856,7 @@ class Site91Source implements VideoSource {
       }
     }
 
-    timer = Timer(deadline.difference(DateTime.now()), () => settle(null));
+    // The enclosing phase owns the deadline and reports timeout before canceling.
     cancelToken.whenCancel.then((_) => settle(null));
     pump();
     return result.future;

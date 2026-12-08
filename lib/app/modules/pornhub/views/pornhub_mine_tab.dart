@@ -199,7 +199,7 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
       case PornHubMineSection.savedPlaylists:
         _ctrl.selectMineSlot(section: 2);
       case PornHubMineSection.history:
-        if (_ctrl.history.isEmpty) unawaited(_ctrl.loadHistory());
+        if (_ctrl.history.isEmpty || _ctrl.historyDirty) unawaited(_ctrl.loadHistory());
     }
   }
 
@@ -576,6 +576,7 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
           currentPage: _ctrl.playlistPage,
           onJump: _ctrl.jumpPlaylistPage,
           items: _ctrl.playlistVideos,
+          playlistId: _ctrl.selectedPublicPlaylistId.value ?? _ctrl.selectedPlaylistId.value,
           loading: _ctrl.isLoadingPublicPlaylists.value || _ctrl.isLoadingPlaylistVideos.value,
           error: _ctrl.publicPlaylistsError.value ?? _ctrl.playlistVideosError.value,
           emptyHint: _ctrl.publicPlaylists.isEmpty ? '还没有公开片单' : '该片单还没有视频',
@@ -593,6 +594,7 @@ class _PornHubMineTabState extends State<PornHubMineTab> {
           currentPage: _ctrl.playlistPage,
           onJump: _ctrl.jumpPlaylistPage,
           items: _ctrl.playlistVideos,
+          playlistId: _ctrl.selectedSavedPlaylistId.value ?? _ctrl.selectedPlaylistId.value,
           loading: _ctrl.isLoadingMyPlaylists.value || _ctrl.isLoadingPlaylistVideos.value,
           error: _ctrl.myPlaylistsError.value ?? _ctrl.playlistVideosError.value,
           emptyHint: _ctrl.myPlaylists.isEmpty ? '还没有收藏任何片单' : '该片单还没有视频',
@@ -651,6 +653,7 @@ Widget _playlistCover(PornHubPlaylist p, ColorScheme colors, double size) {
 class _VideoPane extends StatelessWidget {
   const _VideoPane({
     required this.items,
+    this.playlistId,
     this.currentPage = 1,
     this.onJump,
     required this.loading,
@@ -664,6 +667,7 @@ class _VideoPane extends StatelessWidget {
   final bool hasMore;
   final VoidCallback? onLoadMore;
   final List<VideoItem> items;
+  final String? playlistId;
   final int currentPage;
   final ValueChanged<int>? onJump;
   final bool loading;
@@ -715,6 +719,7 @@ class _VideoPane extends StatelessWidget {
                 ),
                 gridBuilder: (pageItems) => SliverPornHubGrid(
                   videos: pageItems,
+                  playlistId: playlistId,
                   onDownload: enqueuePornHubDownload,
                 ),
               ),

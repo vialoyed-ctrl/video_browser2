@@ -22,6 +22,7 @@ void main() {
     final controller = PlayerController();
     addTearDown(controller.onClose);
 
+    controller.showControls.value = false;
     controller.onVerticalDragRight(-40, 400);
     expect(controller.showVolumeHud.value, isTrue);
     expect(controller.showControls.value, isFalse);
@@ -38,6 +39,7 @@ void main() {
     final controller = PlayerController();
     addTearDown(controller.onClose);
 
+    controller.showControls.value = false;
     controller.onVerticalDragLeft(-40, 400);
     expect(controller.showBrightnessHud.value, isTrue);
     expect(controller.showControls.value, isFalse);
@@ -50,6 +52,25 @@ void main() {
     expect(controller.showControls.value, isFalse);
   });
 
+  for (final brightness in [false, true]) {
+    test('vertical gesture preserves visible controls (brightness=$brightness)', () {
+      final controller = PlayerController();
+      addTearDown(controller.onClose);
+      controller.showControls.value = true;
+      if (brightness) {
+        controller.onVerticalDragLeft(-40, 400);
+      } else {
+        controller.onVerticalDragRight(-40, 400);
+      }
+      expect(controller.showControls.value, isTrue);
+      controller.toggleControls();
+      expect(controller.showControls.value, isTrue);
+      expect(controller.showBrightnessHud.value, isFalse);
+      expect(controller.showVolumeHud.value, isFalse);
+      controller.toggleControls();
+      expect(controller.showControls.value, isFalse);
+    });
+  }
   test('locked controls remain visible after vertical drag and tap clears HUD', () {
     final controller = PlayerController();
     addTearDown(controller.onClose);
